@@ -25,8 +25,8 @@ type PartitionPressure struct {
 	Accepting bool
 }
 
-// PartitionState owns the per-partition runtime state: a buffered record queue,
-// backpressure flags, commit-progress tracking, and lifecycle management.
+// PartitionState owns the per-partition runtime state: a buffered record
+// queue, commit-progress tracking, and lifecycle management.
 type PartitionState struct {
 	ctx                context.Context
 	log                *slog.Logger
@@ -44,7 +44,6 @@ type PartitionState struct {
 	bufferedRecords    int
 	maxBufferedRecords int
 	accepting          bool
-	backpressurePaused bool
 	dirty              bool
 }
 
@@ -57,6 +56,9 @@ func NewPartitionState(
 	subscription Subscription,
 	queueCapacity int,
 ) *PartitionState {
+	if queueCapacity < 1 {
+		queueCapacity = 1
+	}
 	stateCtx, cancel := context.WithCancel(parent)
 	return &PartitionState{
 		ctx:                stateCtx,
@@ -74,7 +76,6 @@ func NewPartitionState(
 		maxBufferedRecords: queueCapacity,
 		bufferedRecords:    0,
 		accepting:          true,
-		backpressurePaused: false,
 		dirty:              false,
 		lifecycle:          partitionLifecycleRunning,
 	}
@@ -94,16 +95,6 @@ func (s *PartitionState) Context() context.Context {
 // Subscription returns the subscription configuration for this partition.
 func (s *PartitionState) Subscription() Subscription {
 	return s.subscription
-}
-
-// IsAccepting reports whether the state is still accepting new work (not yet
-// closing/stopped). The dispatcher uses it after applying a kgo pause to
-// detect a revoke that raced the pause: the undo-resume must follow the kgo
-// call, not the earlier flag set.
-func (s *PartitionState) IsAccepting() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.accepting
 }
 
 // Done returns a read-only channel that is closed when the worker runner
@@ -198,44 +189,6 @@ func (s *PartitionState) Pressure() PartitionPressure {
 	}
 }
 
-// TryPauseBackpressure marks the partition as pause-by-backpressure if the
-// queue is at the high watermark (capacity - 1 slots filled) and it was still
-// accepting work. Returns true if this call applied the pause, indicating
-// the caller should pause Kafka fetches for this partition.
-func (s *PartitionState) TryPauseBackpressure() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if !s.accepting || s.backpressurePaused {
-		return false
-	}
-	if s.bufferedRecords < s.maxBufferedRecords-1 {
-		return false
-	}
-
-	s.backpressurePaused = true
-	return true
-}
-
-// TryResumeBackpressure clears the backpressure pause flag if the queue has
-// drained to the low watermark (capacity / 2 remaining) and was currently
-// paused by backpressure. Returns true if the flag was cleared, indicating
-// the caller should resume Kafka fetches for this partition.
-func (s *PartitionState) TryResumeBackpressure() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if !s.accepting || !s.backpressurePaused {
-		return false
-	}
-	if s.bufferedRecords > s.maxBufferedRecords/2 {
-		return false
-	}
-
-	s.backpressurePaused = false
-	return true
-}
-
 // AdvanceCommitOffset advances the next commit offset based on a successfully
 // resolved record. Returns true if the offset was advanced.
 func (s *PartitionState) AdvanceCommitOffset(record *kgo.Record) bool {
@@ -297,7 +250,6 @@ func (s *PartitionState) BeginClosing() {
 
 	s.lifecycle = partitionLifecycleClosing
 	s.accepting = false
-	s.backpressurePaused = false
 	s.queueCloseOnce.Do(func() {
 		close(s.queue)
 	})
@@ -313,7 +265,6 @@ func (s *PartitionState) MarkStopped() {
 	s.mu.Lock()
 	s.lifecycle = partitionLifecycleStopped
 	s.accepting = false
-	s.backpressurePaused = false
 	s.mu.Unlock()
 
 	s.closeDoneOnce.Do(func() {

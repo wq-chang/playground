@@ -7,12 +7,6 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// partitionPauser is the subset of *kgo.Client used by Dispatcher for
-// per-partition backpressure.
-type partitionPauser interface {
-	PauseFetchPartitions(topicPartitions map[string][]int32) map[string][]int32
-}
-
 // PartitionBatch groups all polled records for one topic-partition.
 type PartitionBatch struct {
 	Key          Key
@@ -25,41 +19,35 @@ type pendingBatch struct {
 	next  int
 }
 
-// Dispatcher owns partition batching, dispatch coordination, and backpressure
-// management. It groups polled records by topic-partition, enqueues them into
-// partition workers, and applies backpressure pauses when queues fill up.
+// Dispatcher owns partition batching and dispatch coordination. It groups
+// polled records by topic-partition and enqueues them into partition workers.
+// All backpressure pauses go through FetchController.
 type Dispatcher struct {
-	router           *Router
-	pauses           *PauseRegistry
-	registry         *PartitionRegistry
-	partitionPauser  partitionPauser
-	partitionResumer partitionResumer // clears sticky kgo pauses when a pause raced a revoke
-	startFn          func(*PartitionState)
-	capacityCh       chan struct{}
-	queueCapacity    int
+	router        *Router
+	fetch         *FetchController
+	registry      *PartitionRegistry
+	startFn       func(*PartitionState)
+	capacityCh    chan struct{}
+	queueCapacity int
 }
 
 // NewDispatcher creates a dispatcher with the given dependencies.
 // startFn is called when a new partition worker needs to be started.
 func NewDispatcher(
 	router *Router,
-	pauses *PauseRegistry,
+	fetch *FetchController,
 	registry *PartitionRegistry,
-	partitionPauser partitionPauser,
-	partitionResumer partitionResumer,
 	startFn func(*PartitionState),
 	queueCapacity int,
 	capacityCh chan struct{},
 ) *Dispatcher {
 	return &Dispatcher{
-		router:           router,
-		pauses:           pauses,
-		registry:         registry,
-		partitionPauser:  partitionPauser,
-		partitionResumer: partitionResumer,
-		startFn:          startFn,
-		queueCapacity:    queueCapacity,
-		capacityCh:       capacityCh,
+		router:        router,
+		fetch:         fetch,
+		registry:      registry,
+		startFn:       startFn,
+		queueCapacity: queueCapacity,
+		capacityCh:    capacityCh,
 	}
 }
 
@@ -90,7 +78,7 @@ func (d *Dispatcher) Dispatch(
 		nextPending := make([]pendingBatch, 0, len(pending))
 
 		for _, cursor := range pending {
-			if d.pauses.IsPaused(cursor.batch.Key.Topic) {
+			if d.fetch.IsTopicPaused(cursor.batch.Key.Topic) {
 				progressed = true
 				continue
 			}
@@ -116,27 +104,7 @@ func (d *Dispatcher) Dispatch(
 				}
 				progressed = true
 				cursor.next += enqueued
-
-				// Apply backpressure pause if queue is at high watermark.
-				if state.TryPauseBackpressure() {
-					key := cursor.batch.Key
-					d.partitionPauser.PauseFetchPartitions(map[string][]int32{
-						key.Topic: {key.Partition},
-					})
-					// A revoke (or partition loss) can complete between
-					// TryPauseBackpressure and the kgo pause above. kgo's pause
-					// set is sticky — it survives rebalances — so if the revoke's
-					// resume ran before the pause landed, the pause would silently
-					// starve the partition when it is re-assigned to this member.
-					// Undo it if the partition is already closing. Any revoke that
-					// races the check still resumes unconditionally in
-					// onPartitionsRevoked.
-					if !state.IsAccepting() && d.partitionResumer != nil {
-						d.partitionResumer.ResumeFetchPartitions(map[string][]int32{
-							key.Topic: {key.Partition},
-						})
-					}
-				}
+				d.fetch.Reconcile(state)
 			}
 		}
 
@@ -158,7 +126,7 @@ func (d *Dispatcher) Dispatch(
 // paused topics and looking up subscriptions from the router.
 func (d *Dispatcher) groupByPartition(records []*kgo.Record) ([]PartitionBatch, error) {
 	subscriptions := d.router.Snapshot()
-	pausedTopics := d.pauses.Snapshot()
+	pausedTopics := d.fetch.PausedTopics()
 	indexByKey := make(map[Key]int)
 	batches := make([]PartitionBatch, 0)
 

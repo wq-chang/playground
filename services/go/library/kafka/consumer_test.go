@@ -225,14 +225,16 @@ type stubFetchClient struct {
 	pausedParts   []map[string][]int32
 	resumedParts  []map[string][]int32
 	pausedTopics  []string
+	resumedTopics []string
 	committed     []map[string]map[int32]kgo.EpochOffset
 	mu            sync.Mutex
 }
 
-func (s *stubFetchClient) PauseFetchPartitions(partitions map[string][]int32) {
+func (s *stubFetchClient) PauseFetchPartitions(partitions map[string][]int32) map[string][]int32 {
 	s.mu.Lock()
 	s.pausedParts = append(s.pausedParts, partitions)
 	s.mu.Unlock()
+	return nil
 }
 
 func (s *stubFetchClient) ResumeFetchPartitions(partitions map[string][]int32) {
@@ -246,6 +248,12 @@ func (s *stubFetchClient) PauseFetchTopics(topics ...string) []string {
 	s.pausedTopics = append(s.pausedTopics, topics...)
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *stubFetchClient) ResumeFetchTopics(topics ...string) {
+	s.mu.Lock()
+	s.resumedTopics = append(s.resumedTopics, topics...)
+	s.mu.Unlock()
 }
 
 func (s *stubFetchClient) CommitOffsetsSync(ctx context.Context, offsets map[string]map[int32]kgo.EpochOffset) error {
@@ -285,7 +293,7 @@ func newTestConsumerWithConfig(t *testing.T, stub *stubFetchClient, cfg *config)
 	t.Helper()
 
 	router := consumer.NewRouter(nil)
-	pauses := consumer.NewPauseRegistry(time.Now, stub)
+	fetch := consumer.NewFetchController(time.Now, stub)
 	run := consumer.NewRunState()
 	registry := consumer.NewPartitionRegistry(nil)
 
@@ -304,13 +312,12 @@ func newTestConsumerWithConfig(t *testing.T, stub *stubFetchClient, cfg *config)
 		dlqProducer:  nil,
 		log:          testlogger.NewLogger(),
 		router:       router,
-		pauses:       pauses,
+		fetch:        fetch,
 		runState:     run,
 		registry:     registry,
 		committer:    committer,
 		dispatcher:   nil,
 		workerRunner: nil,
-		fetchResumer: stub,
 	}
 }
 

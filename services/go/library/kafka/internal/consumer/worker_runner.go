@@ -7,12 +7,6 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// partitionResumer is the subset of *kgo.Client used by WorkerRunner to
-// resume Kafka fetches for a partition when backpressure clears.
-type partitionResumer interface {
-	ResumeFetchPartitions(topicPartitions map[string][]int32)
-}
-
 // WorkerRunner manages per-partition worker goroutines and their lifecycle.
 // It owns the process semaphore for bounding concurrent handler execution.
 type WorkerRunner struct {
@@ -20,12 +14,11 @@ type WorkerRunner struct {
 	committer  *Committer
 	executor   *RecordExecutor
 	registry   *PartitionRegistry
-	pauses     *PauseRegistry
+	fetch      *FetchController
 	logger     *slog.Logger
 	processSem chan struct{}
 	capacityCh chan struct{}
 	dlqWriter  func(ctx context.Context, record *kgo.Record) error
-	resumer    partitionResumer
 }
 
 // NewWorkerRunner creates a worker runner with the given dependencies.
@@ -38,11 +31,10 @@ func NewWorkerRunner(
 	committer *Committer,
 	executor *RecordExecutor,
 	registry *PartitionRegistry,
-	pauses *PauseRegistry,
+	fetch *FetchController,
 	maxConcurrent int,
 	capacityCh chan struct{},
 	dlqWriter func(ctx context.Context, record *kgo.Record) error,
-	resumer partitionResumer,
 ) *WorkerRunner {
 	if maxConcurrent < 1 {
 		maxConcurrent = 1
@@ -52,12 +44,11 @@ func NewWorkerRunner(
 		committer:  committer,
 		executor:   executor,
 		registry:   registry,
-		pauses:     pauses,
+		fetch:      fetch,
 		logger:     logger,
 		processSem: make(chan struct{}, maxConcurrent),
 		capacityCh: capacityCh,
 		dlqWriter:  dlqWriter,
-		resumer:    resumer,
 	}
 }
 
@@ -77,20 +68,14 @@ func (wr *WorkerRunner) partitionLoop(state *PartitionState) {
 			return
 		}
 
+		// The controller owns the backpressure decision: it reads the live
+		// queue pressure and applies the kgo pause/resume under one lock, so a
+		// drain that races an in-flight pause cannot leave a stale pause.
+		wr.fetch.Reconcile(state)
+
 		select {
 		case wr.capacityCh <- struct{}{}:
 		default:
-		}
-
-		// Resume partition if backpressure is cleared and topic is not paused.
-		// The low-watermark check is handled inside TryResumeBackpressure to
-		// provide hysteresis against rapid pause/resume cycles.
-		if !wr.pauses.IsPaused(state.Key().Topic) {
-			if state.TryResumeBackpressure() {
-				wr.resumer.ResumeFetchPartitions(map[string][]int32{
-					state.Key().Topic: {state.Key().Partition},
-				})
-			}
 		}
 
 		if state.Subscription().BatchHandler != nil {
@@ -109,7 +94,7 @@ func (wr *WorkerRunner) processRecords(
 	var lastResolved *kgo.Record
 
 	for _, record := range records {
-		if wr.pauses.IsPaused(state.Key().Topic) {
+		if wr.fetch.IsTopicPaused(state.Key().Topic) {
 			continue
 		}
 
@@ -141,7 +126,7 @@ func (wr *WorkerRunner) processRecords(
 				"topic", record.Topic,
 				"err", result.Cause,
 			)
-			wr.pauses.Pause(record.Topic, result.Cause)
+			wr.fetch.PauseTopic(record.Topic, result.Cause)
 			continue
 		}
 
@@ -178,7 +163,7 @@ func (wr *WorkerRunner) processBatch(
 		return
 	}
 
-	if wr.pauses.IsPaused(state.Key().Topic) {
+	if wr.fetch.IsTopicPaused(state.Key().Topic) {
 		return
 	}
 
@@ -207,7 +192,7 @@ func (wr *WorkerRunner) processBatch(
 			"topic", records[0].Topic,
 			"err", cause,
 		)
-		wr.pauses.Pause(records[0].Topic, cause)
+		wr.fetch.PauseTopic(records[0].Topic, cause)
 		wr.commitResolvedPrefix(state, records, resolvedCount)
 		return
 	}

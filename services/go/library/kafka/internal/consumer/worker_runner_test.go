@@ -31,18 +31,6 @@ func (s *stubWorkerClient) CommitOffsetsSync(
 	return nil
 }
 
-// stubResumer records ResumeFetchPartitions calls for backpressure-resume tests.
-type stubResumer struct {
-	resumed []map[string][]int32
-	mu      sync.Mutex
-}
-
-func (s *stubResumer) ResumeFetchPartitions(topicPartitions map[string][]int32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.resumed = append(s.resumed, topicPartitions)
-}
-
 // failingCommitClient makes every commit fail, simulating a Kafka outage.
 type failingCommitClient struct{}
 
@@ -123,10 +111,9 @@ func subBatch() consumer.Subscription {
 func setupWorker(
 	run *consumer.RunState,
 	reg *consumer.PartitionRegistry,
-	pauses *consumer.PauseRegistry,
+	fetch *consumer.FetchController,
 	client *stubWorkerClient,
 	capacityCh chan struct{},
-	resumer *stubResumer,
 ) *consumer.WorkerRunner {
 	committer := consumer.NewCommitter(reg, client, consumer.CommitConfig{})
 	executor := consumer.NewRecordExecutor(testlogger.NewLogger())
@@ -136,11 +123,10 @@ func setupWorker(
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		capacityCh,
 		nil,
-		resumer,
 	)
 }
 
@@ -148,7 +134,8 @@ func startWorker(t *testing.T) (
 	*consumer.RunState,
 	context.Context,
 	*consumer.PartitionRegistry,
-	*consumer.PauseRegistry,
+	*consumer.FetchController,
+	*fetchBrokerStub,
 	*stubWorkerClient,
 ) {
 	t.Helper()
@@ -156,9 +143,10 @@ func startWorker(t *testing.T) (
 	runCtx, err := run.Begin()
 	require.NoError(t, err, "Begin should succeed")
 	reg := consumer.NewPartitionRegistry(testlogger.NewLogger())
-	pauses := consumer.NewPauseRegistry(time.Now, &stubTopicPauser{})
+	broker := newFetchBrokerStub()
+	fetch := consumer.NewFetchController(time.Now, broker)
 	client := &stubWorkerClient{}
-	return run, runCtx, reg, pauses, client
+	return run, runCtx, reg, fetch, broker, client
 }
 
 func stopWorker(run *consumer.RunState) {
@@ -194,11 +182,11 @@ func assertEventually(t *testing.T, timeout time.Duration, msg string, cond func
 }
 
 func TestWorkerRunner_Start_RunsPartitionLoop(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	capacityCh := make(chan struct{}, 1)
-	wr := setupWorker(run, reg, pauses, client, capacityCh, &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, capacityCh)
 
 	ps := getPS(t, reg, subAck(consumer.AckModeAtLeastOnce), runCtx)
 	wr.Start(ps)
@@ -213,10 +201,10 @@ func TestWorkerRunner_Start_RunsPartitionLoop(t *testing.T) {
 }
 
 func TestWorkerRunner_AtLeastOnce_MarksDirty(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 
 	ps := getPS(t, reg, subAck(consumer.AckModeAtLeastOnce), runCtx)
 	wr.Start(ps)
@@ -229,10 +217,10 @@ func TestWorkerRunner_AtLeastOnce_MarksDirty(t *testing.T) {
 }
 
 func TestWorkerRunner_AtMostOnce_CommitsBeforeProcessing(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 
 	ps := getPS(t, reg, subAck(consumer.AckModeAtMostOnce), runCtx)
 	wr.Start(ps)
@@ -252,10 +240,10 @@ func TestWorkerRunner_AtMostOnce_CommitsBeforeProcessing(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchProcessing(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 
 	ps := getPS(t, reg, subBatch(), runCtx)
 	wr.Start(ps)
@@ -268,7 +256,7 @@ func TestWorkerRunner_BatchProcessing(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchAtMostOnce_CommitsBeforeProcessing(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	sub := consumer.Subscription{
@@ -286,7 +274,7 @@ func TestWorkerRunner_BatchAtMostOnce_CommitsBeforeProcessing(t *testing.T) {
 		AckMode: consumer.AckModeAtMostOnce,
 	}
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 
 	ps := getPS(t, reg, sub, runCtx)
 	wr.Start(ps)
@@ -306,10 +294,10 @@ func TestWorkerRunner_BatchAtMostOnce_CommitsBeforeProcessing(t *testing.T) {
 }
 
 func TestWorkerRunner_TopicPauseOnFailure(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 
 	ps := getPS(t, reg, subFailsThenPause(), runCtx)
 	wr.Start(ps)
@@ -317,12 +305,12 @@ func TestWorkerRunner_TopicPauseOnFailure(t *testing.T) {
 	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 5}})
 
 	assertEventually(t, 2*time.Second, "topic should be paused after handler exhaustion stop", func() bool {
-		return pauses.IsPaused("t")
+		return fetch.IsTopicPaused("t")
 	})
 }
 
 func TestWorkerRunner_SequentialProcessing_AdvancesDirtyOffset(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	// Records flow sequentially through one partition goroutine, so the
@@ -338,11 +326,10 @@ func TestWorkerRunner_SequentialProcessing_AdvancesDirtyOffset(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 
 	ps := getPS(t, reg, subAck(consumer.AckModeAtLeastOnce), runCtx)
@@ -365,7 +352,7 @@ func TestWorkerRunner_SequentialProcessing_AdvancesDirtyOffset(t *testing.T) {
 }
 
 func TestWorkerRunner_DLQFailurePausesTopic_FlushesResolvedPrefix(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	// Handler fails → DLQ exhaustion → DLQ writer also fails. The executor
@@ -403,11 +390,10 @@ func TestWorkerRunner_DLQFailurePausesTopic_FlushesResolvedPrefix(t *testing.T) 
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		failingDLQ,
-		&stubResumer{},
 	)
 
 	wr.Start(ps)
@@ -419,7 +405,7 @@ func TestWorkerRunner_DLQFailurePausesTopic_FlushesResolvedPrefix(t *testing.T) 
 	})
 
 	assertEventually(t, 2*time.Second, "topic must be paused after DLQ publish failure", func() bool {
-		return pauses.IsPaused("t")
+		return fetch.IsTopicPaused("t")
 	})
 
 	// Records 0,1 are flushed at loop exit after the topic pause.
@@ -433,7 +419,7 @@ func TestWorkerRunner_DLQFailurePausesTopic_FlushesResolvedPrefix(t *testing.T) 
 }
 
 func TestWorkerRunner_FlushResolvedBeforeContextCancel(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	record0Started := make(chan struct{})
@@ -467,11 +453,10 @@ func TestWorkerRunner_FlushResolvedBeforeContextCancel(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 	wr.Start(ps)
 
@@ -492,7 +477,7 @@ func TestWorkerRunner_FlushResolvedBeforeContextCancel(t *testing.T) {
 }
 
 func TestWorkerRunner_ContextCancelDuringHandler_DoesNotFailRun(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	handlerStarted := make(chan struct{})
@@ -518,7 +503,7 @@ func TestWorkerRunner_ContextCancelDuringHandler_DoesNotFailRun(t *testing.T) {
 	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
 	require.NoError(t, err, "GetOrCreate should succeed")
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 	wr.Start(ps)
 
 	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 0, LeaderEpoch: 0}})
@@ -537,7 +522,7 @@ func TestWorkerRunner_ContextCancelDuringHandler_DoesNotFailRun(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchContextCancelDuringHandler_DoesNotFailRun(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	handlerStarted := make(chan struct{})
@@ -563,7 +548,7 @@ func TestWorkerRunner_BatchContextCancelDuringHandler_DoesNotFailRun(t *testing.
 	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
 	require.NoError(t, err, "GetOrCreate should succeed")
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 	wr.Start(ps)
 
 	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 0, LeaderEpoch: 0}})
@@ -582,7 +567,7 @@ func TestWorkerRunner_BatchContextCancelDuringHandler_DoesNotFailRun(t *testing.
 }
 
 func TestWorkerRunner_BatchPause_CommitsResolvedPrefix(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	sub := consumer.Subscription{
@@ -603,7 +588,7 @@ func TestWorkerRunner_BatchPause_CommitsResolvedPrefix(t *testing.T) {
 	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
 	require.NoError(t, err, "GetOrCreate should succeed")
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 	wr.Start(ps)
 
 	ps.TryEnqueue([]*kgo.Record{
@@ -612,7 +597,7 @@ func TestWorkerRunner_BatchPause_CommitsResolvedPrefix(t *testing.T) {
 	})
 
 	assertEventually(t, 2*time.Second, "topic should be paused after exhaustion stop", func() bool {
-		return pauses.IsPaused("t")
+		return fetch.IsTopicPaused("t")
 	})
 	assert.Nil(t, run.Err(), "pause must not fail the run")
 
@@ -622,7 +607,7 @@ func TestWorkerRunner_BatchPause_CommitsResolvedPrefix(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchFatal_CommitsResolvedPrefix(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	var calls atomic.Int32
@@ -647,7 +632,7 @@ func TestWorkerRunner_BatchFatal_CommitsResolvedPrefix(t *testing.T) {
 	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
 	require.NoError(t, err, "GetOrCreate should succeed")
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 	wr.Start(ps)
 
 	ps.TryEnqueue([]*kgo.Record{
@@ -666,10 +651,9 @@ func TestWorkerRunner_BatchFatal_CommitsResolvedPrefix(t *testing.T) {
 }
 
 func TestWorkerRunner_ResumesFetchAfterBackpressureDrain(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
 	defer stopWorker(run)
 
-	resumer := &stubResumer{}
 	committer := consumer.NewCommitter(reg, client, consumer.CommitConfig{})
 	executor := consumer.NewRecordExecutor(testlogger.NewLogger())
 	wr := consumer.NewWorkerRunner(
@@ -678,11 +662,10 @@ func TestWorkerRunner_ResumesFetchAfterBackpressureDrain(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		resumer,
 	)
 
 	ps, _, err := reg.GetOrCreate(
@@ -698,34 +681,25 @@ func TestWorkerRunner_ResumesFetchAfterBackpressureDrain(t *testing.T) {
 	for i := range 3 {
 		ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: int64(i)}})
 	}
-	require.True(t, ps.TryPauseBackpressure(), "backpressure pause should apply")
+	fetch.Reconcile(ps)
+	require.True(t, broker.isPartitionPaused(consumer.Key{Topic: "t", Partition: 0}),
+		"backpressure pause should apply")
 
 	wr.Start(ps)
 
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		resumer.mu.Lock()
-		n := len(resumer.resumed)
-		resumer.mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	resumer.mu.Lock()
-	defer resumer.mu.Unlock()
-	require.Equal(t, len(resumer.resumed), 1, "fetch should resume once after backpressure drains")
-	assert.Equal(t, resumer.resumed[0], map[string][]int32{"t": {0}}, "resume should target the drained partition")
+	require.True(t, waitFor(500*time.Millisecond, func() bool {
+		calls := broker.snapshotCalls()
+		return len(calls) > 0 && calls[len(calls)-1] == "resume-part:t:0"
+	}), "fetch should resume after backpressure drains")
+	assert.Equal(t, broker.partitionPauseCount(), 1, "exactly one pause was applied")
 }
 
 func TestWorkerRunner_NoResumeWhenTopicPaused(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
 	defer stopWorker(run)
 
-	pauses.Pause("t", errors.New("exhausted"))
+	fetch.PauseTopic("t", errors.New("exhausted"))
 
-	resumer := &stubResumer{}
 	committer := consumer.NewCommitter(reg, client, consumer.CommitConfig{})
 	executor := consumer.NewRecordExecutor(testlogger.NewLogger())
 	wr := consumer.NewWorkerRunner(
@@ -734,11 +708,10 @@ func TestWorkerRunner_NoResumeWhenTopicPaused(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		resumer,
 	)
 
 	ps, _, err := reg.GetOrCreate(
@@ -752,19 +725,19 @@ func TestWorkerRunner_NoResumeWhenTopicPaused(t *testing.T) {
 	for i := range 3 {
 		ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: int64(i)}})
 	}
-	require.True(t, ps.TryPauseBackpressure(), "backpressure pause should apply")
+	fetch.Reconcile(ps)
 
 	wr.Start(ps)
-	// Settle window for a negative assertion: no resume may ever arrive.
+	// Settle window for a negative assertion: no partition pause or resume may
+	// ever arrive while the topic is durably paused.
 	time.Sleep(200 * time.Millisecond)
 
-	resumer.mu.Lock()
-	defer resumer.mu.Unlock()
-	assert.Equal(t, len(resumer.resumed), 0, "exhaustion-paused topic must not be resumed")
+	assert.Equal(t, broker.snapshotCalls(), []string{"pause-topic:t"},
+		"exhaustion-paused topic must not apply or resume partition pauses")
 }
 
 func TestWorkerRunner_PauseMidBatch_SkipsRemainingUncommitted(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	var calls atomic.Int32
@@ -790,7 +763,7 @@ func TestWorkerRunner_PauseMidBatch_SkipsRemainingUncommitted(t *testing.T) {
 	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
 	require.NoError(t, err, "GetOrCreate should succeed")
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 	wr.Start(ps)
 
 	ps.TryEnqueue([]*kgo.Record{
@@ -800,7 +773,7 @@ func TestWorkerRunner_PauseMidBatch_SkipsRemainingUncommitted(t *testing.T) {
 	})
 
 	assertEventually(t, 2*time.Second, "topic should be paused after exhaustion stop", func() bool {
-		return pauses.IsPaused("t")
+		return fetch.IsTopicPaused("t")
 	})
 	assert.Equal(t, calls.Load(), 2, "record after the pause point must be skipped, not delivered")
 	assert.Nil(t, run.Err(), "pause must not fail the run")
@@ -811,7 +784,7 @@ func TestWorkerRunner_PauseMidBatch_SkipsRemainingUncommitted(t *testing.T) {
 }
 
 func TestWorkerRunner_AtMostOnceCommitFailure_FailsRun(t *testing.T) {
-	run, runCtx, reg, pauses, _ := startWorker(t)
+	run, runCtx, reg, fetch, _, _ := startWorker(t)
 	defer stopWorker(run)
 
 	var handled atomic.Int32
@@ -839,11 +812,10 @@ func TestWorkerRunner_AtMostOnceCommitFailure_FailsRun(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 	wr.Start(ps)
 
@@ -857,7 +829,7 @@ func TestWorkerRunner_AtMostOnceCommitFailure_FailsRun(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchAtMostOnceCommitFailure_FailsRun(t *testing.T) {
-	run, runCtx, reg, pauses, _ := startWorker(t)
+	run, runCtx, reg, fetch, _, _ := startWorker(t)
 	defer stopWorker(run)
 
 	var handled atomic.Int32
@@ -888,11 +860,10 @@ func TestWorkerRunner_BatchAtMostOnceCommitFailure_FailsRun(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 	wr.Start(ps)
 
@@ -906,7 +877,7 @@ func TestWorkerRunner_BatchAtMostOnceCommitFailure_FailsRun(t *testing.T) {
 }
 
 func TestWorkerRunner_AtMostOnceCommitCancel_DoesNotFailRun(t *testing.T) {
-	run, runCtx, reg, pauses, _ := startWorker(t)
+	run, runCtx, reg, fetch, _, _ := startWorker(t)
 	defer stopWorker(run)
 
 	var handled atomic.Int32
@@ -935,11 +906,10 @@ func TestWorkerRunner_AtMostOnceCommitCancel_DoesNotFailRun(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 	wr.Start(ps)
 
@@ -958,10 +928,10 @@ func TestWorkerRunner_AtMostOnceCommitCancel_DoesNotFailRun(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchPausedAtEntry_DoesNotProcess(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
-	pauses.Pause("t", errors.New("exhausted"))
+	fetch.PauseTopic("t", errors.New("exhausted"))
 
 	var calls atomic.Int32
 	sub := consumer.Subscription{
@@ -983,7 +953,7 @@ func TestWorkerRunner_BatchPausedAtEntry_DoesNotProcess(t *testing.T) {
 	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
 	require.NoError(t, err, "GetOrCreate should succeed")
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 	wr.Start(ps)
 
 	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 5, LeaderEpoch: 0}})
@@ -997,7 +967,7 @@ func TestWorkerRunner_BatchPausedAtEntry_DoesNotProcess(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchSlotAcquireCancel_StopsCleanly(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	aStarted := make(chan struct{})
@@ -1052,11 +1022,10 @@ func TestWorkerRunner_BatchSlotAcquireCancel_StopsCleanly(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		1,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 	wr.Start(psA)
 	wr.Start(psB)
@@ -1078,7 +1047,7 @@ func TestWorkerRunner_BatchSlotAcquireCancel_StopsCleanly(t *testing.T) {
 }
 
 func TestWorkerRunner_MaxConcurrentZero_ClampsToOne(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	var running, maxRunning atomic.Int32
@@ -1120,11 +1089,10 @@ func TestWorkerRunner_MaxConcurrentZero_ClampsToOne(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		0,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 	wr.Start(psA)
 	wr.Start(psB)
@@ -1142,7 +1110,7 @@ func TestWorkerRunner_MaxConcurrentZero_ClampsToOne(t *testing.T) {
 }
 
 func TestWorkerRunner_SingleRecordFatal_FlushesResolvedPrefix(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	// An unsupported OnExhausted value makes the executor return a fatal
@@ -1170,7 +1138,7 @@ func TestWorkerRunner_SingleRecordFatal_FlushesResolvedPrefix(t *testing.T) {
 	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
 	require.NoError(t, err, "GetOrCreate should succeed")
 
-	wr := setupWorker(run, reg, pauses, client, make(chan struct{}, 1), &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
 	wr.Start(ps)
 
 	ps.TryEnqueue([]*kgo.Record{
@@ -1183,7 +1151,7 @@ func TestWorkerRunner_SingleRecordFatal_FlushesResolvedPrefix(t *testing.T) {
 		return run.Err() != nil
 	})
 	assert.ErrorContains(t, run.Err(), "unsupported exhausted action", "fatal error should be the executor error")
-	assert.False(t, pauses.IsPaused("t"), "fatal error must not pause the topic")
+	assert.False(t, fetch.IsTopicPaused("t"), "fatal error must not pause the topic")
 
 	// Records 0,1 must be flushed before the fatal return.
 	off, hasOff := ps.SnapshotDirtyOffset()
@@ -1192,7 +1160,7 @@ func TestWorkerRunner_SingleRecordFatal_FlushesResolvedPrefix(t *testing.T) {
 }
 
 func TestWorkerRunner_BatchAtMostOnceCommitCancel_DoesNotFailRun(t *testing.T) {
-	run, runCtx, reg, pauses, _ := startWorker(t)
+	run, runCtx, reg, fetch, _, _ := startWorker(t)
 	defer stopWorker(run)
 
 	var handled atomic.Int32
@@ -1224,11 +1192,10 @@ func TestWorkerRunner_BatchAtMostOnceCommitCancel_DoesNotFailRun(t *testing.T) {
 		committer,
 		executor,
 		reg,
-		pauses,
+		fetch,
 		4,
 		make(chan struct{}, 1),
 		nil,
-		&stubResumer{},
 	)
 	wr.Start(ps)
 
@@ -1247,13 +1214,13 @@ func TestWorkerRunner_BatchAtMostOnceCommitCancel_DoesNotFailRun(t *testing.T) {
 }
 
 func TestWorkerRunner_CapacitySignalNonBlockingWhenFull(t *testing.T) {
-	run, runCtx, reg, pauses, client := startWorker(t)
+	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
 
 	capacityCh := make(chan struct{}, 1)
 	capacityCh <- struct{}{} // pre-fill: a token is already pending for the dispatcher
 
-	wr := setupWorker(run, reg, pauses, client, capacityCh, &stubResumer{})
+	wr := setupWorker(run, reg, fetch, client, capacityCh)
 
 	ps := getPS(t, reg, subAck(consumer.AckModeAtLeastOnce), runCtx)
 	wr.Start(ps)

@@ -32,16 +32,38 @@ func dequeueCtx(t *testing.T) context.Context {
 	return ctx
 }
 
-func TestPartitionState_IsAccepting(t *testing.T) {
-	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 64)
-	assert.True(t, ps.IsAccepting(), "fresh state accepts work")
+func TestPartitionState_Pressure(t *testing.T) {
+	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 10)
+
+	enqueued, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: 0}})
+	assert.Equal(t, enqueued, 1, "enqueue")
+
+	p := ps.Pressure()
+	assert.Equal(t, p.Buffered, 1, "buffered reflects enqueue")
+	assert.Equal(t, p.High, 9, "high watermark is capacity-1")
+	assert.Equal(t, p.Low, 5, "low watermark is capacity/2")
+	assert.True(t, p.Accepting, "fresh state accepts work")
 
 	ps.BeginClosing()
-	assert.False(t, ps.IsAccepting(), "closing state rejects work")
+	p = ps.Pressure()
+	assert.False(t, p.Accepting, "closing state is not accepting")
 
-	stopped := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 1}, testSubscription(), 64)
+	stopped := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 1}, testSubscription(), 10)
 	stopped.MarkStopped()
-	assert.False(t, stopped.IsAccepting(), "stopped state rejects work")
+	assert.False(t, stopped.Pressure().Accepting, "stopped state is not accepting")
+}
+
+func TestPartitionState_Pressure_ClampsHighForCapacityOne(t *testing.T) {
+	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 1)
+	p := ps.Pressure()
+	assert.Equal(t, p.High, 1, "high must be at least 1")
+	assert.Equal(t, p.Low, 0, "low is 0")
+}
+
+func TestPartitionState_ClampsZeroCapacity(t *testing.T) {
+	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 0)
+	enqueued, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: 0}})
+	assert.Equal(t, enqueued, 1, "zero capacity is clamped to 1")
 }
 
 func TestPartitionState_New(t *testing.T) {
@@ -317,146 +339,6 @@ func TestPartitionState_Dequeue_DoesNotHangWhenCtxCancelled(t *testing.T) {
 	}
 }
 
-func TestPartitionState_TryPauseBackpressure_QueueFull(t *testing.T) {
-	ps := consumer.NewPartitionState(
-		context.Background(),
-		testlogger.NewLogger(),
-		consumer.Key{Topic: "t", Partition: 1},
-		testSubscription(),
-		10,
-	)
-
-	// Enqueue 9 batches (high watermark for capacity 10 is 9).
-	for i := range 9 {
-		n, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: int64(i)}})
-		assert.Equal(t, n, 1, "should enqueue record %d", i)
-	}
-
-	paused := ps.TryPauseBackpressure()
-	assert.True(t, paused, "should pause when queue is at high watermark (9 of 10)")
-}
-
-func TestPartitionState_TryPauseBackpressure_NotFullEnough(t *testing.T) {
-	ps := consumer.NewPartitionState(
-		context.Background(),
-		testlogger.NewLogger(),
-		consumer.Key{Topic: "t", Partition: 1},
-		testSubscription(),
-		10,
-	)
-
-	// Enqueue only 8 batches (below high watermark of 9).
-	for i := range 8 {
-		n, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: int64(i)}})
-		assert.Equal(t, n, 1, "should enqueue record %d", i)
-	}
-
-	paused := ps.TryPauseBackpressure()
-	assert.False(t, paused, "should not pause below high watermark (8 of 10)")
-}
-
-func TestPartitionState_TryPauseBackpressure_Idempotent(t *testing.T) {
-	ps := consumer.NewPartitionState(
-		context.Background(),
-		testlogger.NewLogger(),
-		consumer.Key{Topic: "t", Partition: 1},
-		testSubscription(),
-		10,
-	)
-
-	// Fill to high watermark.
-	for i := range 9 {
-		ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: int64(i)}})
-	}
-
-	ps.TryPauseBackpressure()
-	paused := ps.TryPauseBackpressure()
-	assert.False(t, paused, "second pause should return false")
-}
-
-func TestPartitionState_TryPauseBackpressure_NotAccepting(t *testing.T) {
-	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 1}, testSubscription(), 10)
-	ps.BeginClosing()
-
-	// Fill to high watermark.
-	for i := range 9 {
-		ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: int64(i)}})
-	}
-
-	paused := ps.TryPauseBackpressure()
-	assert.False(t, paused, "should not pause when not accepting")
-}
-
-func TestPartitionState_TryResumeBackpressure_DrainsLow(t *testing.T) {
-	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 1}, testSubscription(), 10)
-
-	// Fill to high watermark and pause.
-	for i := range 9 {
-		ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: int64(i)}})
-	}
-	ps.TryPauseBackpressure()
-
-	// Dequeue 5 batches: remaining = 4, which is <= capacity/2 = 5.
-	for range 5 {
-		ps.Dequeue(dequeueCtx(t))
-	}
-
-	resumed := ps.TryResumeBackpressure()
-	assert.True(t, resumed, "should resume when queue drains to low watermark (4 of 10)")
-}
-
-func TestPartitionState_TryResumeBackpressure_NotLowEnough(t *testing.T) {
-	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 1}, testSubscription(), 10)
-
-	// Fill to high watermark and pause.
-	for i := range 9 {
-		ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: int64(i)}})
-	}
-	ps.TryPauseBackpressure()
-
-	// Dequeue only 2 batches: remaining = 7, which is above capacity/2 = 5.
-	for range 2 {
-		ps.Dequeue(dequeueCtx(t))
-	}
-
-	resumed := ps.TryResumeBackpressure()
-	assert.False(t, resumed, "should not resume when above low watermark (7 of 10)")
-}
-
-func TestPartitionState_TryResumeBackpressure_NotPaused(t *testing.T) {
-	ps := consumer.NewPartitionState(
-		context.Background(),
-		testlogger.NewLogger(),
-		consumer.Key{Topic: "t", Partition: 1},
-		testSubscription(),
-		10,
-	)
-
-	resumed := ps.TryResumeBackpressure()
-	assert.False(t, resumed, "resume without pause should return false")
-}
-
-func TestPartitionState_TryResumeBackpressure_NotAccepting(t *testing.T) {
-	ps := consumer.NewPartitionState(
-		context.Background(),
-		testlogger.NewLogger(),
-		consumer.Key{Topic: "t", Partition: 1},
-		testSubscription(),
-		10,
-	)
-
-	// Fill to high watermark and pause.
-	for i := range 9 {
-		ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: int64(i)}})
-	}
-	ps.TryPauseBackpressure()
-
-	ps.BeginClosing()
-
-	resumed := ps.TryResumeBackpressure()
-	assert.False(t, resumed, "should not resume when not accepting")
-}
-
 func TestPartitionState_AdvanceCommitOffset(t *testing.T) {
 	ps := consumer.NewPartitionState(
 		context.Background(),
@@ -616,7 +498,7 @@ func TestPartitionState_BeginClosing_StopsAccepting(t *testing.T) {
 
 	enqueued, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 1}})
 	assert.Equal(t, enqueued, 0, "should not accept records after closing")
-	assert.False(t, ps.TryPauseBackpressure(), "backpressure pause should fail when not accepting")
+	assert.False(t, ps.Pressure().Accepting, "closing state is not accepting")
 }
 
 func TestPartitionState_BeginClosing_WhenAlreadyClosing(t *testing.T) {

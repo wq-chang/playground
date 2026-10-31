@@ -38,24 +38,12 @@ type Consumer struct {
 	dlqProducer  DLQProducer
 	log          *slog.Logger
 	router       *consumer.Router
-	pauses       *consumer.PauseRegistry
+	fetch        *consumer.FetchController
 	runState     *consumer.RunState
 	registry     *consumer.PartitionRegistry
 	committer    *consumer.Committer
 	dispatcher   *consumer.Dispatcher
 	workerRunner *consumer.WorkerRunner
-	// fetchResumer clears stale partition-level pauses in the kgo client when
-	// partitions are revoked. The full client satisfies this interface; it is
-	// an interface so rebalance behavior is unit-testable.
-	fetchResumer fetchResumer
-}
-
-// fetchResumer is the subset of *kgo.Client used to clear stale
-// partition-level pauses when partitions are revoked. kgo's pause set is
-// sticky and survives rebalances, so a leftover pause must be cleared
-// explicitly. The full client satisfies this interface.
-type fetchResumer interface {
-	ResumeFetchPartitions(topicPartitions map[string][]int32)
 }
 
 // commitOffsetsSync wraps kgo.Client.CommitOffsetsSync's callback-based API
@@ -110,7 +98,7 @@ func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*
 	logger := cfg.logger
 
 	router := consumer.NewRouter(kgoClient.AddConsumeTopics)
-	pauses := consumer.NewPauseRegistry(time.Now, kgoClient)
+	fetch := consumer.NewFetchController(time.Now, kgoClient)
 	runState := consumer.NewRunState()
 
 	registry := consumer.NewPartitionRegistry(logger)
@@ -140,19 +128,16 @@ func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*
 		committer,
 		executor,
 		registry,
-		pauses,
+		fetch,
 		cfg.workers,
 		capacityCh,
 		dlqWriter,
-		kgoClient,
 	)
 
 	dispatcher := consumer.NewDispatcher(
 		router,
-		pauses,
+		fetch,
 		registry,
-		kgoClient,
-		kgoClient,
 		workerRunner.Start,
 		cfg.queueCapacity,
 		capacityCh,
@@ -174,13 +159,12 @@ func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*
 		dlqProducer:  dlqProducer,
 		log:          logger,
 		router:       router,
-		pauses:       pauses,
+		fetch:        fetch,
 		runState:     runState,
 		registry:     registry,
 		committer:    committer,
 		dispatcher:   dispatcher,
 		workerRunner: workerRunner,
-		fetchResumer: kgoClient,
 	}, nil
 }
 
@@ -275,6 +259,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 	// Shut down all partition workers unconditionally so that Wait() can
 	// complete even when a fatal error has been recorded.
 	states := c.registry.BeginClosingAll()
+	if !clientClosed {
+		// Resume every backpressure-paused partition so a Consumer that is
+		// restarted via Run does not inherit a sticky kgo partition pause.
+		c.fetch.ForgetAllPartitions()
+	}
 
 	if runErr := c.runState.Err(); runErr == nil && !clientClosed {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), c.cfg.shutdownTimeout)
@@ -369,35 +358,22 @@ func (c *Consumer) runDispatch(ctx context.Context) error {
 // onPartitionsRevoked handles partition revocation.
 func (c *Consumer) onPartitionsRevoked(
 	ctx context.Context,
-	cl *kgo.Client,
+	_ *kgo.Client,
 	partitions map[string][]int32,
 ) {
 	if len(partitions) == 0 {
 		return
 	}
 
-	// Why resume and not pause: kgo's pause set is sticky — revoking a
-	// partition does NOT clear a partition-level pause (verified in
-	// franz-go v1.21.1: the paused set is only mutated by the public
-	// Pause*/Resume* methods; the join/sync/revoke machinery never touches
-	// it), and fetch-request building skips any cursor where
-	// paused.has(topic, partition). A leftover pause — from the dispatcher's
-	// backpressure pause, or a previous revoke — would therefore silently
-	// starve the partition if it is ever re-assigned to this member.
-	// Pausing revoked partitions is also unnecessary: with
-	// BlockRebalanceOnPoll, franz-go guarantees that no subsequent poll
-	// returns records for revoked partitions once this callback completes.
-	// So instead of pausing, we resume — clearing stale partition-level
-	// pauses exactly when the partition leaves us. Topic-level pauses from
-	// the stop-on-exhausted policy (PauseFetchTopics) are a separate kgo
-	// pause set and are not affected.
-	if c.fetchResumer != nil {
-		c.fetchResumer.ResumeFetchPartitions(partitions)
-	} else if cl != nil {
-		cl.ResumeFetchPartitions(partitions)
-	}
-
+	// Order matters: BeginClosing flips Accepting=false first, so a worker
+	// Reconcile racing this revoke cannot re-pause the partition after the
+	// controller forgets it. ForgetPartitions then clears the desired state
+	// and unconditionally resumes kgo's sticky partition pause set. kgo's
+	// pause set only changes via the public Pause*/Resume* methods, so a
+	// leftover backpressure pause would otherwise silently starve a
+	// re-assigned partition.
 	states := c.registry.BeginClosing(partitions)
+	c.fetch.ForgetPartitions(partitions)
 
 	// The rebalance hook's context is the client's context with no deadline,
 	// so bound the drain + final commit ourselves: draining past the group's
@@ -422,12 +398,10 @@ func (c *Consumer) onPartitionsLost(
 ) {
 	c.log.WarnContext(ctx, "partitions lost; dropping in-memory commit progress", "partitions", partitions)
 	c.registry.DropLost(partitions)
-	// kgo's pause set is sticky: drop the state but clear any partition-level
-	// pause left on the lost partitions, or a later re-assignment would
-	// silently starve them.
-	if c.fetchResumer != nil {
-		c.fetchResumer.ResumeFetchPartitions(partitions)
-	}
+	// DropLost already closed the states (Accepting=false); now clear the
+	// desired state and unconditionally resume, or a later re-assignment
+	// would silently starve the partitions on kgo's sticky pause set.
+	c.fetch.ForgetPartitions(partitions)
 }
 
 // mergeRunContexts combines the parent context with the run context so that

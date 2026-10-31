@@ -52,15 +52,17 @@ func (c *failingOffsetClient) CommitOffsetsSync(_ context.Context, _ map[string]
 }
 
 // stubBrokerClient satisfies the narrow *kgo.Client subsets that the pipeline
-// components depend on: Router's add-topics hook, Dispatcher's partition
-// pauser, and WorkerRunner's partition resumer. It records calls so tests can
-// assert client interaction, but performs no network I/O — these tests
-// dispatch records directly and never poll a broker.
+// components depend on: Router's add-topics hook and FetchController's
+// fetch-control calls (via the embedded fetchBrokerStub). It performs no
+// network I/O — these tests dispatch records directly and never poll a broker.
 type stubBrokerClient struct {
-	addedTopics  []string
-	pausedParts  []map[string][]int32
-	resumedParts []map[string][]int32
-	mu           sync.Mutex
+	*fetchBrokerStub
+	addedTopics []string
+	mu          sync.Mutex
+}
+
+func newStubBrokerClient() *stubBrokerClient {
+	return &stubBrokerClient{fetchBrokerStub: newFetchBrokerStub()}
 }
 
 // AddConsumeTopics implements the addTopics hook consumed by Router.
@@ -68,21 +70,6 @@ func (s *stubBrokerClient) AddConsumeTopics(topics ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.addedTopics = append(s.addedTopics, topics...)
-}
-
-// PauseFetchPartitions implements partitionPauser for Dispatcher.
-func (s *stubBrokerClient) PauseFetchPartitions(parts map[string][]int32) map[string][]int32 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pausedParts = append(s.pausedParts, parts)
-	return parts
-}
-
-// ResumeFetchPartitions implements partitionResumer for WorkerRunner.
-func (s *stubBrokerClient) ResumeFetchPartitions(parts map[string][]int32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.resumedParts = append(s.resumedParts, parts)
 }
 
 func subRecordHandler(fn func(context.Context, *kgo.Record) error) consumer.Subscription {
@@ -101,16 +88,16 @@ func setupIntegration(t *testing.T, cl consumer.OffsetClient) (
 	*consumer.Router,
 	*consumer.PartitionRegistry,
 	*consumer.Committer,
-	*consumer.PauseRegistry,
+	*consumer.FetchController,
 	*consumer.Dispatcher,
 ) {
 	t.Helper()
 
-	client := &stubBrokerClient{}
+	client := newStubBrokerClient()
 
 	logger := testlogger.NewLogger()
 	router := consumer.NewRouter(client.AddConsumeTopics)
-	pauses := consumer.NewPauseRegistry(time.Now, &stubTopicPauser{})
+	fetch := consumer.NewFetchController(time.Now, client)
 	run := consumer.NewRunState()
 	registry := consumer.NewPartitionRegistry(logger)
 
@@ -128,16 +115,15 @@ func setupIntegration(t *testing.T, cl consumer.OffsetClient) (
 
 	wr := consumer.NewWorkerRunner(
 		logger, run, committer, executor,
-		registry, pauses,
+		registry, fetch,
 		4,
 		capacityCh,
 		nil, // dlqWriter
-		client,
 	)
 
-	dispatcher := consumer.NewDispatcher(router, pauses, registry, client, nil, wr.Start, 64, capacityCh)
+	dispatcher := consumer.NewDispatcher(router, fetch, registry, wr.Start, 64, capacityCh)
 
-	return run, router, registry, committer, pauses, dispatcher
+	return run, router, registry, committer, fetch, dispatcher
 }
 
 // TestIntegration_FullPipeline_Success dispatches records, verifies handler
@@ -207,7 +193,7 @@ func TestPipeline_FullRun_Success(t *testing.T) {
 // pauses the topic and stops processing.
 func TestPipeline_ExhaustionPausesTopic(t *testing.T) {
 	cl := &offsetRecorder{}
-	run, router, registry, committer, pauses, dis := setupIntegration(t, cl)
+	run, router, registry, committer, fetch, dis := setupIntegration(t, cl)
 
 	var handled atomic.Int32
 	handler := func(_ context.Context, _ *kgo.Record) error {
@@ -233,7 +219,7 @@ func TestPipeline_ExhaustionPausesTopic(t *testing.T) {
 		"Dispatch should succeed")
 
 	require.True(t, waitFor(2*time.Second, func() bool {
-		return pauses.IsPaused("test-topic")
+		return fetch.IsTopicPaused("test-topic")
 	}), "topic should be paused after exhaustion")
 
 	// Second dispatch should skip the paused topic.
@@ -450,7 +436,8 @@ func TestPipeline_FatalErrorDoesNotDeadlock(t *testing.T) {
 
 	// Commit loop should exit after Stop().
 	select {
-	case <-commitDone:
+	case err := <-commitDone:
+		assert.NoError(t, err, "commit loop should exit cleanly")
 	case <-time.After(2 * time.Second):
 		t.Fatal("commit loop did not exit after Stop()")
 	}
