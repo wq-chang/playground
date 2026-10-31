@@ -30,16 +30,20 @@
 // Subscription.FailurePolicy controls retries and what happens after retries
 // are exhausted. A subscription can pause the topic and leave the failed record
 // uncommitted, commit past the record, or publish it to a dead-letter topic and
-// commit only after the dead-letter publish succeeds.
+// commit only after the dead-letter publish succeeds. A paused topic is visible
+// through Consumer.PausedTopics and can be recovered without restarting the
+// process with Consumer.ResumeTopic; resume is at-least-once, so records from
+// the last committed offset may be redelivered.
 //
 // # Backpressure
 //
 // Each topic-partition has a bounded record queue (configurable via
-// WithQueueCapacity). When a queue fills to its high watermark, the consumer
-// pauses fetching from that partition to apply backpressure. Fetching resumes
-// automatically when the queue drains below the low watermark, providing
-// hysteresis against rapid pause/resume cycles. Use WithShutdownTimeout to control
-// how long graceful shutdown waits for drain + final commit.
+// WithQueueCapacity). When a queue fills to its high watermark, FetchController
+// pauses fetching from that partition; fetching resumes automatically when the
+// queue drains below the low watermark, providing hysteresis against rapid
+// pause/resume cycles. FetchController is the single owner of every fetch
+// pause/resume call. Use WithShutdownTimeout to control how long graceful
+// shutdown waits for drain + final commit.
 //
 // # Producing
 //

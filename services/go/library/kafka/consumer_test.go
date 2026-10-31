@@ -159,6 +159,18 @@ func TestConsumer_AddBatchTopic(t *testing.T) {
 	assert.NotNil(t, got.BatchHandler, "batch handler should be set")
 }
 
+func TestConsumer_ResumeTopic(t *testing.T) {
+	kgoClient := newTestKgoClient(t)
+	cfg := newConfig([]string{"localhost:9092"}, "test-group")
+	c, err := newConsumer(cfg, kgoClient, nil)
+	require.NoError(t, err, "newConsumer should succeed")
+
+	assert.True(t, c.fetch.PauseTopic("t", errors.New("boom")), "pause applies")
+	assert.True(t, c.ResumeTopic("t"), "resume removes the pause")
+	assert.False(t, c.ResumeTopic("t"), "second resume is a no-op")
+	assert.Equal(t, len(c.PausedTopics()), 0, "no paused topics left")
+}
+
 func TestConsumer_Run_CancelsOnContext(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")

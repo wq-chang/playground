@@ -31,6 +31,9 @@ type DLQProducer interface {
 	ProduceSync(ctx context.Context, record *kgo.Record) error
 }
 
+// PauseInfo records why and when a topic was paused.
+type PauseInfo = consumer.PauseInfo
+
 // Consumer is the topic subscription and consumption API.
 type Consumer struct {
 	cfg          *config
@@ -223,6 +226,20 @@ func (c *Consumer) AddTopic(topic string, handler Handler) error {
 // AddBatchTopic registers a batch handler using the default ack mode.
 func (c *Consumer) AddBatchTopic(topic string, handler BatchHandler) error {
 	return c.AddSubscription(newDefaultBatchSubscription(topic, handler, c.cfg.defaultAckMode))
+}
+
+// PausedTopics returns an immutable snapshot of the topics currently paused
+// after retry exhaustion or DLQ failure, keyed by topic.
+func (c *Consumer) PausedTopics() map[string]PauseInfo {
+	return c.fetch.PausedTopics()
+}
+
+// ResumeTopic clears a durable retry-exhaustion pause and resumes fetching the
+// topic. It is safe to call from any goroutine. Records from the last
+// committed offset may be redelivered (at-least-once). It returns true when a
+// pause was removed.
+func (c *Consumer) ResumeTopic(topic string) bool {
+	return c.fetch.ResumeTopic(topic)
 }
 
 // Run starts the consumer loop.
