@@ -193,7 +193,10 @@ func NewKafka(ctx context.Context, imageName string) (*Kafka, error) {
 // buildContainerRequest constructs the configuration for the Kafka container,
 // including environment variables, exposed ports, and lifecycle hooks.
 func buildContainerRequest(imageName string) testcontainers.GenericContainerRequest {
-	reuseName := SanitizeContainerName("kafka", imageName)
+	// Session-scoped name: same session → same name → reuse; different
+	// session → different name → fresh container. Ryuk still manages the
+	// container's lifetime (reap at session end).
+	reuseName := SessionScopedName("kafka", imageName)
 
 	return testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
