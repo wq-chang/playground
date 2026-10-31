@@ -643,3 +643,17 @@ func TestPartitionState_NextOffset_AtMostOnce(t *testing.T) {
 	_, ok := ps.NextOffset()
 	assert.False(t, ok, "handled at-most-once records must never be replayed")
 }
+
+func TestPartitionState_NextOffset_PrefersEarlierUnresolved(t *testing.T) {
+	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 10)
+
+	enqueued, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: 8, LeaderEpoch: 0}})
+	assert.Equal(t, enqueued, 1, "enqueue seeds nextCommitOffset")
+
+	// A later failed record must not hide the earlier skipped one.
+	ps.MarkUnresolved(&kgo.Record{Offset: 10, LeaderEpoch: 0})
+
+	next, ok := ps.NextOffset()
+	assert.True(t, ok, "earliest unresolved offset is reported")
+	assert.Equal(t, next.Offset, int64(8), "the earlier skipped record wins over the later failure")
+}

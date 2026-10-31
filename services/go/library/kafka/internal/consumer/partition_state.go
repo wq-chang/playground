@@ -207,15 +207,15 @@ func (s *PartitionState) MarkUnresolved(record *kgo.Record) {
 	s.resumeOffset = kgo.EpochOffset{Epoch: record.LeaderEpoch, Offset: record.Offset}
 }
 
-// NextOffset returns the offset of the first record that has not been
-// resolved, when the partition is still accepting work and the subscription is
-// at-least-once. It is the offset a resumed consumer must seek back to in order
-// to retry the record whose failure paused the topic. The epoch is the record's
-// epoch; callers that do not know the next record's epoch should seek with
-// epoch -1. At-most-once returns false for handled records because they are
-// committed before processing and must never be replayed; records dropped
-// before their commit are still covered by a dropped-offset floor
-// (dispatcher or worker).
+// NextOffset returns the earliest offset of a record that has not been
+// resolved (the minimum of the commit cursor and the failed record), when the
+// partition is still accepting work and the subscription is at-least-once. It
+// is the offset a resumed consumer must seek back to in order to retry the
+// record whose failure paused the topic. The epoch is the record's epoch;
+// callers that do not know the next record's epoch should seek with epoch -1.
+// At-most-once returns false for handled records because they are committed
+// before processing and must never be replayed; records dropped before their
+// commit are still covered by a dropped-offset floor (dispatcher or worker).
 func (s *PartitionState) NextOffset() (kgo.EpochOffset, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -225,7 +225,7 @@ func (s *PartitionState) NextOffset() (kgo.EpochOffset, bool) {
 	}
 
 	next := s.nextCommitOffset
-	if s.resumeOffset.Offset > next.Offset {
+	if s.resumeOffset.Offset >= 0 && (next.Offset < 0 || s.resumeOffset.Offset < next.Offset) {
 		next = s.resumeOffset
 	}
 	if next.Offset < 0 {

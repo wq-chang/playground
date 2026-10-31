@@ -723,3 +723,123 @@ func TestKafkaConsumerGroupRebalance(t *testing.T) {
 	waitForMemberCleanStop(t, a, 10*time.Second, "member a close")
 	waitForMemberCleanStop(t, b, 10*time.Second, "member b close")
 }
+
+// TestKafkaConsumerResumeAfterRunRestartRetriesFailedRecord proves the failing
+// offset survives a Run restart: run 1 pauses on offset 1, the partition state
+// is cleaned up at shutdown, and run 2's ResumeTopic still seeks back to offset
+// 1 instead of the first skipped record.
+func TestKafkaConsumerResumeAfterRunRestartRetriesFailedRecord(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	topic := fmt.Sprintf("test-resume-restart-%d", time.Now().UnixNano())
+	require.NoError(t, testKafka.CreateTopic(ctx, topic), "failed to create topic")
+
+	var (
+		fail atomic.Bool
+		mu   sync.Mutex
+		seen []int64
+	)
+	fail.Store(true)
+	retried := make(chan struct{}, 1)
+
+	client, err := kafka.New(
+		testKafka.PlainBrokers,
+		fmt.Sprintf("test-group-resume-restart-%d", time.Now().UnixNano()),
+		kafka.WithSubscription(kafka.Subscription{
+			Topic: topic,
+			Handler: func(_ context.Context, record *kgo.Record) error {
+				mu.Lock()
+				seen = append(seen, record.Offset)
+				mu.Unlock()
+				if fail.Load() && record.Offset == 1 {
+					return fmt.Errorf("boom")
+				}
+				if !fail.Load() && record.Offset == 1 {
+					select {
+					case retried <- struct{}{}:
+					default:
+					}
+				}
+				return nil
+			},
+			BatchHandler:  nil,
+			AckMode:       kafka.AckModeAtLeastOnce,
+			FailurePolicy: kafka.FailurePolicy{},
+		}),
+		kafka.WithKgoOptions(kgo.ConsumeResetOffset(kgo.NewOffset().AtStart())),
+	)
+	require.NoError(t, err, "failed to create kafka client")
+	defer client.Close()
+
+	runErrs := make(chan error, 2)
+
+	// Run 1: offset 0 succeeds, offset 1 fails and pauses the topic.
+	ctx1, cancel1 := context.WithCancel(ctx)
+	go func() { runErrs <- client.Consumer.Run(ctx1) }()
+	for i, value := range []string{"first", "fail-me", "third"} {
+		require.NoError(t, client.Producer.ProduceSync(ctx, &kgo.Record{
+			Topic: topic,
+			Value: []byte(value),
+		}), "failed to produce record %d", i)
+	}
+
+	require.True(t, waitForCondition(10*time.Second, func() bool {
+		return len(client.Consumer.PausedTopics()) == 1
+	}), "topic should pause after the failure")
+	require.True(t, waitForCondition(10*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, off := range seen {
+			if off == 1 {
+				return true
+			}
+		}
+		return false
+	}), "handler should see offset 1 once")
+
+	cancel1()
+	select {
+	case err := <-runErrs:
+		if err != nil && ctx1.Err() == nil {
+			t.Fatalf("first run should stop cleanly: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("first run did not stop")
+	}
+
+	// Run 2: fix the handler, restart the same Consumer, and resume.
+	fail.Store(false)
+	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+	go func() { runErrs <- client.Consumer.Run(ctx2) }()
+
+	require.True(t, client.Consumer.ResumeTopic(topic), "resume should remove the pause")
+
+	select {
+	case <-retried:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the failed record to be retried after the run restart")
+	}
+
+	mu.Lock()
+	got := append([]int64(nil), seen...)
+	mu.Unlock()
+	ones := 0
+	for _, off := range got {
+		if off == 1 {
+			ones++
+		}
+	}
+	assert.GreaterOrEqual(t, ones, 2, "offset 1 must be retried after the run restart, got %v", got)
+
+	cancel2()
+	select {
+	case err := <-runErrs:
+		if err != nil && ctx2.Err() == nil {
+			t.Fatalf("second run should stop cleanly: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("second run did not stop")
+	}
+}

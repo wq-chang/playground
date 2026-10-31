@@ -935,3 +935,31 @@ func TestConsumer_ResumeTopicSeeksDroppedAtMostOncePartition(t *testing.T) {
 	want := map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}}
 	assert.Equal(t, stub.setOffsets[0], want, "at-most-once uses the dropped floor, not the state seed")
 }
+
+func TestConsumer_ResumeTopicSeeksEarlierUnresolvedOffset(t *testing.T) {
+	stub := &stubFetchClient{}
+	c := newTestConsumer(t, stub)
+
+	key := consumer.Key{Topic: "t", Partition: 0}
+	sub := consumer.Subscription{
+		Topic:         "t",
+		Handler:       func(context.Context, *kgo.Record) error { return nil },
+		BatchHandler:  nil,
+		FailurePolicy: consumer.FailurePolicy{MaxAttempts: 1, RetryBackoff: 0, DLQ: nil, OnExhausted: consumer.ExhaustedActionStop},
+		AckMode:       consumer.AckModeAtLeastOnce,
+	}
+	state, _, err := c.registry.GetOrCreate(context.Background(), key, sub, 10)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	enqueued, _ := state.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 8, LeaderEpoch: 0}})
+	require.Equal(t, enqueued, 1, "enqueue")
+	state.MarkUnresolved(&kgo.Record{Topic: "t", Partition: 0, Offset: 10, LeaderEpoch: 0})
+
+	c.fetch.PauseTopic("t", errors.New("exhausted"))
+	require.True(t, c.ResumeTopic("t"), "resume removes the pause")
+
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	require.Equal(t, len(stub.setOffsets), 1, "resume must seek once")
+	want := map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 8}}}
+	assert.Equal(t, stub.setOffsets[0], want, "seek to the earliest unresolved offset, not the later failure")
+}

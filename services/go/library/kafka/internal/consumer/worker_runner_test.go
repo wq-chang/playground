@@ -352,7 +352,7 @@ func TestWorkerRunner_SequentialProcessing_AdvancesDirtyOffset(t *testing.T) {
 }
 
 func TestWorkerRunner_DLQFailurePausesTopic_FlushesResolvedPrefix(t *testing.T) {
-	run, runCtx, reg, fetch, _, client := startWorker(t)
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
 	defer stopWorker(run)
 
 	// Handler fails → DLQ exhaustion → DLQ writer also fails. The executor
@@ -416,6 +416,12 @@ func TestWorkerRunner_DLQFailurePausesTopic_FlushesResolvedPrefix(t *testing.T) 
 	assert.True(t, hasOff, "should have dirty offset")
 	assert.Equal(t, off.Offset, 2, "should commit up to offset 2")
 	assert.Nil(t, run.Err(), "pause after DLQ failure must not fail the run")
+
+	fetch.ForgetAllPartitions()
+	require.True(t, fetch.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "the failing DLQ record must be floored")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 2}}},
+		"seek to the record whose DLQ publish failed")
 }
 
 func TestWorkerRunner_FlushResolvedBeforeContextCancel(t *testing.T) {

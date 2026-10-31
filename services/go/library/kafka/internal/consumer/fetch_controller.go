@@ -151,12 +151,12 @@ func (fc *FetchController) PauseTopic(topic string, cause error) bool {
 
 // ResumeTopic clears a durable topic pause. Before resuming, it rewinds the
 // given partition offsets in kgo so the record whose failure paused the topic
-// is retried. Partitions whose records were dropped while the topic was paused
-// but that have no tracked state are included from the dropped-offset floors.
-// The seek happens while the topic is still paused, so no fetch can race it.
-// The caller supplies epoch -1 offsets because the next record's epoch is not
-// known; -1 disables kgo's truncation check and is the safe choice for a
-// rewind.
+// is retried. Partitions whose records were dropped or failed while the topic
+// was paused but that have no tracked state are included from the
+// dropped-offset floors. The seek happens while the topic is still paused, so
+// no fetch can race it. The caller supplies epoch -1 offsets because the next
+// record's epoch is not known; -1 disables kgo's truncation check and is the
+// safe choice for a rewind.
 //
 // kgo documents SetOffsets as unsupported concurrent with a rebalance or a
 // commit; this call is therefore best-effort. If the partition is revoked or
@@ -203,6 +203,10 @@ func (fc *FetchController) ResumeTopic(topic string, offsets map[string]map[int3
 // must then keep the record instead of dropping it. Taking the controller lock
 // makes the drop decision and the resume mutually exclusive: a record is either
 // recorded for the seek or delivered, never silently lost in between.
+//
+// Worker call sites also use it to pin the record that caused the pause; they
+// ignore the result because the preceding MarkUnresolved already covers the
+// concurrent-resume case.
 func (fc *FetchController) MarkDroppedIfPaused(key Key, offset int64) bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
