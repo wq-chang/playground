@@ -604,6 +604,10 @@ func TestWorkerRunner_BatchPause_CommitsResolvedPrefix(t *testing.T) {
 	off, hasOff := ps.SnapshotDirtyOffset()
 	require.True(t, hasOff, "resolved prefix must be committed before pausing")
 	assert.Equal(t, off.Offset, 1, "should commit up to record 0 (offset 0 + 1)")
+
+	next, hasNext := ps.NextOffset()
+	require.True(t, hasNext, "failed batch record must be marked for resume")
+	assert.Equal(t, next.Offset, int64(1), "seek offset points at the failed batch record")
 }
 
 func TestWorkerRunner_BatchFatal_CommitsResolvedPrefix(t *testing.T) {
@@ -1231,4 +1235,22 @@ func TestWorkerRunner_CapacitySignalNonBlockingWhenFull(t *testing.T) {
 		return len(reg.SnapshotDirtyStates()) == 1
 	})
 	assert.Equal(t, len(capacityCh), 1, "full capacity channel must not be pushed into again")
+}
+
+func TestWorkerRunner_PauseMarksUnresolvedOffset(t *testing.T) {
+	run, runCtx, reg, fetch, _, client := startWorker(t)
+	defer stopWorker(run)
+
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
+	ps := getPS(t, reg, subFailsThenPause(), runCtx)
+	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 7}})
+	wr.Start(ps)
+
+	assertEventually(t, time.Second, "topic should be paused after exhaustion", func() bool {
+		return fetch.IsTopicPaused("t")
+	})
+
+	next, ok := ps.NextOffset()
+	require.True(t, ok, "failed record must be marked for resume")
+	assert.Equal(t, next.Offset, int64(7), "seek offset points at the failed record")
 }

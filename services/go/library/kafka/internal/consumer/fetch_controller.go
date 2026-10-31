@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
 	"go-services/library/gsync"
 )
 
@@ -20,6 +22,7 @@ type fetchPauser interface {
 	ResumeFetchTopics(topics ...string)
 	PauseFetchPartitions(topicPartitions map[string][]int32) map[string][]int32
 	ResumeFetchPartitions(topicPartitions map[string][]int32)
+	SetOffsets(offsets map[string]map[int32]kgo.EpochOffset)
 }
 
 // PauseInfo records why and when a topic was paused.
@@ -137,14 +140,22 @@ func (fc *FetchController) PauseTopic(topic string, cause error) bool {
 	return true
 }
 
-// ResumeTopic clears a durable topic pause and resumes fetching. Returns true
-// when a pause was removed.
-func (fc *FetchController) ResumeTopic(topic string) bool {
+// ResumeTopic clears a durable topic pause. Before resuming, it rewinds the
+// given partition offsets in kgo so the record whose failure paused the topic
+// is retried. The seek happens while the topic is still paused, so no fetch can
+// race it. The caller supplies epoch -1 offsets because the next record's
+// epoch is not known; -1 disables kgo's truncation check and is the safe choice
+// for a rewind. Returns true when a pause was removed.
+func (fc *FetchController) ResumeTopic(topic string, offsets map[string]map[int32]kgo.EpochOffset) bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 
 	if _, ok := fc.topics[topic]; !ok {
 		return false
+	}
+
+	if len(offsets) > 0 {
+		fc.broker.SetOffsets(offsets)
 	}
 
 	delete(fc.topics, topic)

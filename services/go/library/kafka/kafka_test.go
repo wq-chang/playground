@@ -362,6 +362,98 @@ func TestKafkaConsumerStopPausesTopicOnly(t *testing.T) {
 	}
 }
 
+// TestKafkaConsumerResumeTopicRetriesFailedRecord proves that ResumeTopic
+// rewinds a paused topic to the first unresolved offset, so the record whose
+// failure paused it is actually retried after the cause is fixed.
+func TestKafkaConsumerResumeTopicRetriesFailedRecord(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	topic := fmt.Sprintf("test-resume-topic-%d", time.Now().UnixNano())
+	require.NoError(t, testKafka.CreateTopic(ctx, topic), "failed to create topic")
+
+	var (
+		fail  atomic.Bool
+		calls atomic.Int32
+		mu    sync.Mutex
+		seen  []int64
+	)
+	fail.Store(true)
+
+	client, err := kafka.New(
+		testKafka.PlainBrokers,
+		fmt.Sprintf("test-group-resume-%d", time.Now().UnixNano()),
+		kafka.WithSubscription(kafka.Subscription{
+			Topic: topic,
+			Handler: func(_ context.Context, record *kgo.Record) error {
+				calls.Add(1)
+				mu.Lock()
+				seen = append(seen, record.Offset)
+				mu.Unlock()
+				if fail.Load() {
+					return fmt.Errorf("boom")
+				}
+				return nil
+			},
+			BatchHandler:  nil,
+			AckMode:       kafka.AckModeAtLeastOnce,
+			FailurePolicy: kafka.FailurePolicy{},
+		}),
+		kafka.WithKgoOptions(kgo.ConsumeResetOffset(kgo.NewOffset().AtStart())),
+	)
+	require.NoError(t, err, "failed to create kafka client")
+	defer client.Close()
+
+	runErrs := make(chan error, 1)
+	go func() {
+		runErrs <- client.Consumer.Run(ctx)
+	}()
+
+	require.NoError(t, client.Producer.ProduceSync(ctx, &kgo.Record{
+		Topic: topic,
+		Value: []byte("retry-me"),
+	}), "failed to produce message")
+
+	require.True(t, waitForCondition(10*time.Second, func() bool {
+		return len(client.Consumer.PausedTopics()) == 1
+	}), "topic should pause after the handler failure")
+
+	// Fix the cause and resume. The seek must replay the failed record (offset 0).
+	fail.Store(false)
+	require.True(t, client.Consumer.ResumeTopic(topic), "resume should remove the pause")
+
+	require.True(t, waitForCondition(10*time.Second, func() bool {
+		return calls.Load() >= 2
+	}), "the failed record should be retried after resume")
+
+	mu.Lock()
+	got := append([]int64(nil), seen...)
+	mu.Unlock()
+	require.GreaterOrEqual(t, len(got), 2, "handler should run at least twice")
+	assert.Equal(t, got[0], int64(0), "first attempt is offset 0")
+	assert.Equal(t, got[1], int64(0), "resume must replay offset 0, not skip past it")
+	assert.Equal(t, len(client.Consumer.PausedTopics()), 0, "topic should no longer be paused")
+
+	select {
+	case err := <-runErrs:
+		if err != nil && ctx.Err() == nil {
+			t.Fatalf("consumer should keep running after resume: %v", err)
+		}
+	default:
+	}
+}
+
+func waitForCondition(timeout time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return cond()
+}
+
 // partitionTracker records the highest message sequence observed per partition.
 type partitionTracker struct {
 	last map[int32]int

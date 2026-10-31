@@ -19,20 +19,22 @@ import (
 // fetchBrokerStub implements consumer.fetchPauser for tests. It records calls
 // and mirrors the paused sets that kgo would maintain.
 type fetchBrokerStub struct {
-	onPause func() // invoked before a partition pause is recorded (test hook)
-	topics  map[string]bool
-	parts   map[consumer.Key]bool
-	calls   []string
-	mu      sync.Mutex
+	onPause    func() // invoked before a partition pause is recorded (test hook)
+	topics     map[string]bool
+	parts      map[consumer.Key]bool
+	calls      []string
+	setOffsets []map[string]map[int32]kgo.EpochOffset
+	mu         sync.Mutex
 }
 
 func newFetchBrokerStub() *fetchBrokerStub {
 	return &fetchBrokerStub{
-		onPause: nil,
-		calls:   nil,
-		topics:  make(map[string]bool),
-		parts:   make(map[consumer.Key]bool),
-		mu:      sync.Mutex{},
+		onPause:    nil,
+		calls:      nil,
+		topics:     make(map[string]bool),
+		parts:      make(map[consumer.Key]bool),
+		setOffsets: nil,
+		mu:         sync.Mutex{},
 	}
 }
 
@@ -68,6 +70,13 @@ func (s *fetchBrokerStub) PauseFetchPartitions(parts map[string][]int32) map[str
 		}
 	}
 	return nil
+}
+
+func (s *fetchBrokerStub) SetOffsets(offsets map[string]map[int32]kgo.EpochOffset) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, "set-offsets")
+	s.setOffsets = append(s.setOffsets, offsets)
 }
 
 func (s *fetchBrokerStub) ResumeFetchPartitions(parts map[string][]int32) {
@@ -311,10 +320,26 @@ func TestFetchController_ResumeTopic(t *testing.T) {
 	fc := consumer.NewFetchController(time.Now, broker)
 	fc.PauseTopic("t", errors.New("exhausted"))
 
-	assert.True(t, fc.ResumeTopic("t"), "resume removes the pause")
-	assert.False(t, fc.ResumeTopic("t"), "second resume is a no-op")
+	assert.True(t, fc.ResumeTopic("t", nil), "resume removes the pause")
+	assert.False(t, fc.ResumeTopic("t", nil), "second resume is a no-op")
 	assert.False(t, fc.IsTopicPaused("t"), "topic no longer paused")
 	assert.False(t, broker.isTopicPaused("t"), "kgo topic resume applied")
+}
+
+func TestFetchController_ResumeTopicSeeksBeforeResume(t *testing.T) {
+	broker := newFetchBrokerStub()
+	fc := consumer.NewFetchController(time.Now, broker)
+	fc.PauseTopic("t", errors.New("exhausted"))
+
+	offsets := map[string]map[int32]kgo.EpochOffset{
+		"t": {0: {Epoch: -1, Offset: 42}},
+	}
+	assert.True(t, fc.ResumeTopic("t", offsets), "resume removes the pause")
+
+	assert.Equal(t, broker.snapshotCalls(), []string{"pause-topic:t", "set-offsets", "resume-topic:t"},
+		"the seek must happen while the topic is still paused, before the resume")
+	require.Equal(t, len(broker.setOffsets), 1, "exactly one seek call")
+	assert.Equal(t, broker.setOffsets[0], offsets, "seek payload")
 }
 
 // TestFetchController_ForgetAllPartitions covers run reuse: a partition paused

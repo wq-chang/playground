@@ -236,11 +236,32 @@ func (c *Consumer) PausedTopics() map[string]PauseInfo {
 }
 
 // ResumeTopic clears a durable retry-exhaustion pause and resumes fetching the
-// topic. It is safe to call from any goroutine. Records from the last
-// committed offset may be redelivered (at-least-once). It returns true when a
-// pause was removed.
+// topic. Each owned partition is first sought back to its first unresolved
+// offset, so the record whose failure paused the topic (and any records skipped
+// while it was paused) is retried. Reprocessing is at-least-once: records after
+// the last commit may be delivered again. It is safe to call from any goroutine
+// and returns true when a pause was removed.
 func (c *Consumer) ResumeTopic(topic string) bool {
-	return c.fetch.ResumeTopic(topic)
+	if !c.fetch.IsTopicPaused(topic) {
+		return false
+	}
+
+	states := c.registry.StatesForTopic(topic)
+	offsets := make(map[string]map[int32]kgo.EpochOffset)
+	for _, state := range states {
+		next, ok := state.NextOffset()
+		if !ok {
+			continue
+		}
+		if offsets[topic] == nil {
+			offsets[topic] = make(map[int32]kgo.EpochOffset)
+		}
+		// The next record's leader epoch is unknown; -1 disables kgo's
+		// truncation check, which is the safe choice when rewinding.
+		offsets[topic][state.Key().Partition] = kgo.EpochOffset{Epoch: -1, Offset: next.Offset}
+	}
+
+	return c.fetch.ResumeTopic(topic, offsets)
 }
 
 // Run starts the consumer loop.
@@ -280,6 +301,9 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if !clientClosed {
 		// Resume every backpressure-paused partition so a Consumer that is
 		// restarted via Run does not inherit a sticky kgo partition pause.
+		// When the client was closed externally we skip this: kgo has already
+		// torn down its fetchers and this Consumer cannot run again, so the
+		// stale pause state is inert.
 		c.fetch.ForgetAllPartitions()
 	}
 

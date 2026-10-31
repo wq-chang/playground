@@ -240,6 +240,7 @@ type stubFetchClient struct {
 	pausedTopics  []string
 	resumedTopics []string
 	committed     []map[string]map[int32]kgo.EpochOffset
+	setOffsets    []map[string]map[int32]kgo.EpochOffset
 	mu            sync.Mutex
 }
 
@@ -256,6 +257,12 @@ func (s *stubFetchClient) ResumeFetchPartitions(partitions map[string][]int32) {
 	}
 	s.mu.Lock()
 	s.resumedParts = append(s.resumedParts, partitions)
+	s.mu.Unlock()
+}
+
+func (s *stubFetchClient) SetOffsets(offsets map[string]map[int32]kgo.EpochOffset) {
+	s.mu.Lock()
+	s.setOffsets = append(s.setOffsets, offsets)
 	s.mu.Unlock()
 }
 
@@ -387,6 +394,7 @@ func TestConsumer_OnPartitionsRevoked_CommitsSelectedOffsets(t *testing.T) {
 		resumedParts:  nil,
 		pausedTopics:  nil,
 		resumedTopics: nil,
+		setOffsets:    nil,
 		committed:     nil,
 		mu:            sync.Mutex{},
 	}
@@ -421,6 +429,7 @@ func TestConsumer_OnPartitionsRevoked_FailsRunOnCommitError(t *testing.T) {
 		resumedParts:  nil,
 		pausedTopics:  nil,
 		resumedTopics: nil,
+		setOffsets:    nil,
 		committed:     nil,
 		mu:            sync.Mutex{},
 	}
@@ -436,7 +445,7 @@ func TestConsumer_OnPartitionsRevoked_FailsRunOnCommitError(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsRevoked_WaitsForDrainBeforeCommit(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, setOffsets: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	key := consumer.Key{Topic: "t", Partition: 0}
@@ -467,7 +476,7 @@ func TestConsumer_OnPartitionsRevoked_WaitsForDrainBeforeCommit(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsLost_DropsSelectedOffsets(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, setOffsets: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	addTestPartition(t, c, "topic-a", 1, 5, 4, true)
@@ -496,7 +505,7 @@ func TestConsumer_OnPartitionsLost_DropsSelectedOffsets(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsRevoked_UsesCallbackContextForFinalCommit(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, setOffsets: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	addTestPartition(t, c, "t", 0, 5, 4, true)
@@ -515,7 +524,7 @@ func TestConsumer_OnPartitionsRevoked_UsesCallbackContextForFinalCommit(t *testi
 }
 
 func TestConsumer_OnPartitionsRevoked_StopsWaitingWhenContextCancelled(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, setOffsets: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	// Create a partition state that blocks on drain (not stopped, not closed).
@@ -791,4 +800,30 @@ func TestConsumer_OnPartitionsRevoked_ClosesBeforeResuming(t *testing.T) {
 
 	assert.True(t, sawNotAccepting,
 		"BeginClosing must flip Accepting before ForgetPartitions resumes")
+}
+
+func TestConsumer_ResumeTopicSeeksFirstUnresolved(t *testing.T) {
+	stub := &stubFetchClient{}
+	c := newTestConsumer(t, stub)
+
+	key := consumer.Key{Topic: "t", Partition: 0}
+	sub := consumer.Subscription{
+		Topic:         "t",
+		Handler:       func(context.Context, *kgo.Record) error { return nil },
+		BatchHandler:  nil,
+		FailurePolicy: consumer.FailurePolicy{MaxAttempts: 1, RetryBackoff: 0, DLQ: nil, OnExhausted: consumer.ExhaustedActionStop},
+		AckMode:       consumer.AckModeAtLeastOnce,
+	}
+	state, _, err := c.registry.GetOrCreate(context.Background(), key, sub, 10)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	state.MarkUnresolved(&kgo.Record{Topic: "t", Partition: 0, Offset: 42, LeaderEpoch: 0})
+
+	c.fetch.PauseTopic("t", errors.New("exhausted"))
+	require.True(t, c.ResumeTopic("t"), "resume removes the pause")
+
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	require.Equal(t, len(stub.setOffsets), 1, "resume must seek once")
+	want := map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 42}}}
+	assert.Equal(t, stub.setOffsets[0], want, "seek to the first unresolved record")
 }

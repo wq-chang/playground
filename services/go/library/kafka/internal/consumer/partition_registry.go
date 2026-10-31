@@ -59,6 +59,21 @@ func (r *PartitionRegistry) GetOrCreate(
 	return ps, true, nil
 }
 
+// StatesForTopic returns the currently tracked partition states for a topic.
+// The returned slice is a snapshot; states may be cleaned up concurrently.
+func (r *PartitionRegistry) StatesForTopic(topic string) []*PartitionState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	states := make([]*PartitionState, 0)
+	for key, state := range r.partitions {
+		if key.Topic == topic {
+			states = append(states, state)
+		}
+	}
+	return states
+}
+
 // ClearDirty unconditionally removes dirty tracking for a key.
 func (r *PartitionRegistry) ClearDirty(key Key) {
 	r.mu.Lock()

@@ -126,6 +126,12 @@ func (wr *WorkerRunner) processRecords(
 				"topic", record.Topic,
 				"err", result.Cause,
 			)
+			// Remember the failed record before the topic becomes resumable:
+			// ResumeTopic seeks partitions back to their first unresolved
+			// offset so this record is retried.
+			if state.Subscription().AckMode == AckModeAtLeastOnce {
+				state.MarkUnresolved(record)
+			}
 			wr.fetch.PauseTopic(record.Topic, result.Cause)
 			continue
 		}
@@ -192,8 +198,14 @@ func (wr *WorkerRunner) processBatch(
 			"topic", records[0].Topic,
 			"err", cause,
 		)
-		wr.fetch.PauseTopic(records[0].Topic, cause)
+		// Remember the failed record before the topic becomes resumable:
+		// ResumeTopic seeks partitions back to their first unresolved offset
+		// so this record is retried.
+		if state.Subscription().AckMode == AckModeAtLeastOnce && resolvedCount < len(records) {
+			state.MarkUnresolved(records[resolvedCount])
+		}
 		wr.commitResolvedPrefix(state, records, resolvedCount)
+		wr.fetch.PauseTopic(records[0].Topic, cause)
 		return
 	}
 

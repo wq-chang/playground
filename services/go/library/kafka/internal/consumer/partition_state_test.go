@@ -60,6 +60,29 @@ func TestPartitionState_Pressure_ClampsHighForCapacityOne(t *testing.T) {
 	assert.Equal(t, p.Low, 0, "low is 0")
 }
 
+func TestPartitionState_NextOffset(t *testing.T) {
+	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 10)
+
+	_, ok := ps.NextOffset()
+	assert.False(t, ok, "fresh state has no unresolved offset")
+
+	ps.MarkUnresolved(&kgo.Record{Offset: 42, LeaderEpoch: 0})
+	next, ok := ps.NextOffset()
+	assert.True(t, ok, "unresolved offset is reported")
+	assert.Equal(t, next.Offset, int64(42), "offset points at the failed record")
+	assert.Equal(t, next.Epoch, int32(0), "epoch is preserved")
+
+	// A later resolved offset wins over a stale unresolved mark.
+	ps.AdvanceCommitOffset(&kgo.Record{Offset: 100, LeaderEpoch: 0})
+	next, ok = ps.NextOffset()
+	assert.True(t, ok, "resolved offset is reported")
+	assert.Equal(t, next.Offset, int64(101), "max of resolved and unresolved")
+
+	ps.BeginClosing()
+	_, ok = ps.NextOffset()
+	assert.False(t, ok, "closing partition has no resume offset")
+}
+
 func TestPartitionState_ClampsZeroCapacity(t *testing.T) {
 	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 0)
 	enqueued, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: 0}})

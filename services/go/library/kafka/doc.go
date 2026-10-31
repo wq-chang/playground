@@ -32,8 +32,10 @@
 // uncommitted, commit past the record, or publish it to a dead-letter topic and
 // commit only after the dead-letter publish succeeds. A paused topic is visible
 // through Consumer.PausedTopics and can be recovered without restarting the
-// process with Consumer.ResumeTopic; resume is at-least-once, so records from
-// the last committed offset may be redelivered.
+// process with Consumer.ResumeTopic. Resume seeks each partition back to its
+// first unresolved offset, so the record that paused the topic is retried;
+// reprocessing is at-least-once, so records after the last commit may be
+// delivered again.
 //
 // # Backpressure
 //
