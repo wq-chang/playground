@@ -205,8 +205,8 @@ func (fc *FetchController) ResumeTopic(topic string, offsets map[string]map[int3
 // recorded for the seek or delivered, never silently lost in between.
 //
 // Worker call sites also use it to pin the record that caused the pause; they
-// ignore the result because the preceding MarkUnresolved already covers the
-// concurrent-resume case.
+// ignore the result because a concurrent in-run resume already sees the
+// state's nextCommitOffset as its seek source.
 func (fc *FetchController) MarkDroppedIfPaused(key Key, offset int64) bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
@@ -294,4 +294,16 @@ func (fc *FetchController) resumeTopicPartitionsLocked(topic string) {
 	}
 	slices.Sort(ids)
 	fc.broker.ResumeFetchPartitions(map[string][]int32{topic: ids})
+}
+
+// DropIfPaused reports whether a record at offset in key should be dropped
+// because its topic is durably paused. When it returns true it records the
+// offset as a resume floor under the controller lock; when it returns false the
+// caller must keep and process the record (the pause was cleared or never
+// applied). The lock-free fast path avoids the mutex for unpaused topics.
+func (fc *FetchController) DropIfPaused(key Key, offset int64) bool {
+	if !fc.IsTopicPaused(key.Topic) {
+		return false
+	}
+	return fc.MarkDroppedIfPaused(key, offset)
 }

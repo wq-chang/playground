@@ -37,7 +37,6 @@ type PartitionState struct {
 	subscription       Subscription
 	nextCommitOffset   kgo.EpochOffset
 	committedOffset    kgo.EpochOffset
-	resumeOffset       kgo.EpochOffset
 	lifecycle          partitionLifecycle
 	queueCloseOnce     sync.Once
 	closeDoneOnce      sync.Once
@@ -70,7 +69,6 @@ func NewPartitionState(
 		subscription:       subscription,
 		nextCommitOffset:   kgo.EpochOffset{Epoch: -1, Offset: -1},
 		committedOffset:    kgo.EpochOffset{Epoch: -1, Offset: -1},
-		resumeOffset:       kgo.EpochOffset{Epoch: -1, Offset: -1},
 		queueCloseOnce:     sync.Once{},
 		closeDoneOnce:      sync.Once{},
 		mu:                 sync.Mutex{},
@@ -197,25 +195,12 @@ func (s *PartitionState) Pressure() PartitionPressure {
 	}
 }
 
-// MarkUnresolved records the first record that failed and caused a durable
-// topic pause. A resumed consumer seeks here when there is no earlier
-// nextCommitOffset (for example, when the very first record of a partition is
-// the one that failed).
-func (s *PartitionState) MarkUnresolved(record *kgo.Record) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.resumeOffset = kgo.EpochOffset{Epoch: record.LeaderEpoch, Offset: record.Offset}
-}
-
-// NextOffset returns the earliest offset of a record that has not been
-// resolved (the minimum of the commit cursor and the failed record), when the
+// NextOffset returns the first offset that has not been resolved, when the
 // partition is still accepting work and the subscription is at-least-once. It
-// is the offset a resumed consumer must seek back to in order to retry the
-// record whose failure paused the topic. The epoch is the record's epoch;
-// callers that do not know the next record's epoch should seek with epoch -1.
-// At-most-once returns false for handled records because they are committed
-// before processing and must never be replayed; records dropped before their
-// commit are still covered by a dropped-offset floor (dispatcher or worker).
+// is the offset a resumed consumer must seek back to. At-most-once returns
+// false for handled records because they are committed before processing and
+// must never be replayed; records dropped before their commit are still covered
+// by a dropped-offset floor (dispatcher or worker).
 func (s *PartitionState) NextOffset() (kgo.EpochOffset, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -223,15 +208,10 @@ func (s *PartitionState) NextOffset() (kgo.EpochOffset, bool) {
 	if !s.accepting || s.subscription.AckMode == AckModeAtMostOnce {
 		return kgo.EpochOffset{}, false
 	}
-
-	next := s.nextCommitOffset
-	if s.resumeOffset.Offset >= 0 && (next.Offset < 0 || s.resumeOffset.Offset < next.Offset) {
-		next = s.resumeOffset
-	}
-	if next.Offset < 0 {
+	if s.nextCommitOffset.Offset < 0 {
 		return kgo.EpochOffset{}, false
 	}
-	return next, true
+	return s.nextCommitOffset, true
 }
 
 // AdvanceCommitOffset advances the next commit offset based on a successfully
@@ -251,9 +231,6 @@ func (s *PartitionState) AdvanceCommitOffset(record *kgo.Record) bool {
 
 	s.nextCommitOffset = nextOffset
 	s.dirty = true
-	if s.resumeOffset.Offset >= 0 && s.resumeOffset.Offset < nextOffset.Offset {
-		s.resumeOffset = kgo.EpochOffset{Epoch: -1, Offset: -1}
-	}
 	return true
 }
 

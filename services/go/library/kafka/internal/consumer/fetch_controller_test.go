@@ -392,12 +392,12 @@ func TestFetchController_MarkDroppedIfPaused(t *testing.T) {
 	fc := consumer.NewFetchController(time.Now, broker)
 	key := consumer.Key{Topic: "t", Partition: 0}
 
-	assert.False(t, fc.MarkDroppedIfPaused(key, 7), "unpaused topic must not record a drop")
+	assert.False(t, fc.DropIfPaused(key, 7), "unpaused topic must not record a drop")
 
 	fc.PauseTopic("t", errors.New("exhausted"))
-	assert.True(t, fc.MarkDroppedIfPaused(key, 9), "paused topic records the drop")
-	assert.True(t, fc.MarkDroppedIfPaused(key, 7), "smaller offset is accepted")
-	assert.True(t, fc.MarkDroppedIfPaused(key, 8), "larger offset is ignored")
+	assert.True(t, fc.DropIfPaused(key, 9), "paused topic records the drop")
+	assert.True(t, fc.DropIfPaused(key, 7), "smaller offset is accepted")
+	assert.True(t, fc.DropIfPaused(key, 8), "larger offset is ignored")
 
 	assert.True(t, fc.ResumeTopic("t", nil), "resume")
 	assert.Equal(t, broker.snapshotCalls(), []string{"pause-topic:t", "set-offsets", "resume-topic:t"},
@@ -405,6 +405,8 @@ func TestFetchController_MarkDroppedIfPaused(t *testing.T) {
 	require.Equal(t, len(broker.setOffsets), 1, "one seek")
 	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}},
 		"seek to the earliest dropped offset")
+
+	assert.False(t, fc.DropIfPaused(key, 11), "a resumed topic must not record drops")
 }
 
 func TestFetchController_ResumeTopicMergesDroppedFloors(t *testing.T) {

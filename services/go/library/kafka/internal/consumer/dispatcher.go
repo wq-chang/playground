@@ -78,14 +78,11 @@ func (d *Dispatcher) Dispatch(
 		nextPending := make([]pendingBatch, 0, len(pending))
 
 		for _, cursor := range pending {
-			if d.fetch.IsTopicPaused(cursor.batch.Key.Topic) {
-				first := cursor.batch.Records[cursor.next]
-				if d.fetch.MarkDroppedIfPaused(cursor.batch.Key, first.Offset) {
-					progressed = true
-					continue
-				}
-				// A concurrent ResumeTopic cleared the pause: deliver the
-				// records instead of dropping them into a gap.
+			// DropIfPaused returns false when a concurrent ResumeTopic already
+			// cleared the pause, in which case the records are delivered.
+			if d.fetch.DropIfPaused(cursor.batch.Key, cursor.batch.Records[cursor.next].Offset) {
+				progressed = true
+				continue
 			}
 
 			state, created, err := d.registry.GetOrCreate(
@@ -131,18 +128,13 @@ func (d *Dispatcher) Dispatch(
 // paused topics and looking up subscriptions from the router.
 func (d *Dispatcher) groupByPartition(records []*kgo.Record) ([]PartitionBatch, error) {
 	subscriptions := d.router.Snapshot()
-	pausedTopics := d.fetch.PausedTopics()
 	indexByKey := make(map[Key]int)
 	batches := make([]PartitionBatch, 0)
 
 	for _, record := range records {
 		key := Key{Topic: record.Topic, Partition: record.Partition}
-		if _, paused := pausedTopics[record.Topic]; paused {
-			if d.fetch.MarkDroppedIfPaused(key, record.Offset) {
-				continue
-			}
-			// A concurrent ResumeTopic cleared the pause: include the record
-			// so it is not dropped past the seek target.
+		if d.fetch.DropIfPaused(key, record.Offset) {
+			continue
 		}
 
 		subscription, ok := subscriptions[record.Topic]

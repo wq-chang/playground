@@ -943,45 +943,6 @@ func TestWorkerRunner_AtMostOnceCommitCancel_DoesNotFailRun(t *testing.T) {
 	assert.Equal(t, handled.Load(), 0, "record must not be processed when its commit is cancelled")
 }
 
-func TestWorkerRunner_BatchPausedAtEntry_DoesNotProcess(t *testing.T) {
-	run, runCtx, reg, fetch, _, client := startWorker(t)
-	defer stopWorker(run)
-
-	fetch.PauseTopic("t", errors.New("exhausted"))
-
-	var calls atomic.Int32
-	sub := consumer.Subscription{
-		Topic:   "t",
-		Handler: nil,
-		BatchHandler: func(_ context.Context, _ []*kgo.Record) consumer.BatchResult {
-			calls.Add(1)
-			return consumer.BatchResult{}
-		},
-		FailurePolicy: consumer.FailurePolicy{
-			MaxAttempts:  1,
-			RetryBackoff: 0,
-			DLQ:          nil,
-			OnExhausted:  consumer.ExhaustedActionStop,
-		},
-		AckMode: consumer.AckModeAtLeastOnce,
-	}
-
-	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
-	require.NoError(t, err, "GetOrCreate should succeed")
-
-	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
-	wr.Start(ps)
-
-	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 5, LeaderEpoch: 0}})
-	// Settle window for negative assertions: nothing may be processed.
-	time.Sleep(200 * time.Millisecond)
-
-	assert.Equal(t, calls.Load(), 0, "paused batch must not be processed")
-	assert.Nil(t, run.Err(), "skipping a paused batch must not fail the run")
-	snap := reg.SnapshotDirtyStates()
-	assert.Equal(t, len(snap), 0, "paused batch must not mark the partition dirty")
-}
-
 func TestWorkerRunner_BatchSlotAcquireCancel_StopsCleanly(t *testing.T) {
 	run, runCtx, reg, fetch, _, client := startWorker(t)
 	defer stopWorker(run)
@@ -1249,24 +1210,6 @@ func TestWorkerRunner_CapacitySignalNonBlockingWhenFull(t *testing.T) {
 	assert.Equal(t, len(capacityCh), 1, "full capacity channel must not be pushed into again")
 }
 
-func TestWorkerRunner_PauseMarksUnresolvedOffset(t *testing.T) {
-	run, runCtx, reg, fetch, _, client := startWorker(t)
-	defer stopWorker(run)
-
-	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
-	ps := getPS(t, reg, subFailsThenPause(), runCtx)
-	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 7}})
-	wr.Start(ps)
-
-	assertEventually(t, time.Second, "topic should be paused after exhaustion", func() bool {
-		return fetch.IsTopicPaused("t")
-	})
-
-	next, ok := ps.NextOffset()
-	require.True(t, ok, "failed record must be marked for resume")
-	assert.Equal(t, next.Offset, int64(7), "seek offset points at the failed record")
-}
-
 func TestWorkerRunner_PausedAtEntryRecordsFloor(t *testing.T) {
 	run, runCtx, reg, fetch, broker, client := startWorker(t)
 	defer stopWorker(run)
@@ -1335,13 +1278,31 @@ func TestWorkerRunner_PauseRecordsFailingOffsetFloor(t *testing.T) {
 		"seek to the failing record, not the first skipped record")
 }
 
-func TestWorkerRunner_BatchPausedAtEntryRecordsFloor(t *testing.T) {
+func TestWorkerRunner_BatchPausedAtEntry_DoesNotProcessAndRecordsFloor(t *testing.T) {
 	run, runCtx, reg, fetch, broker, client := startWorker(t)
 	defer stopWorker(run)
 
+	var calls atomic.Int32
+	sub := consumer.Subscription{
+		Topic:   "t",
+		Handler: nil,
+		BatchHandler: func(_ context.Context, _ []*kgo.Record) consumer.BatchResult {
+			calls.Add(1)
+			return consumer.BatchResult{}
+		},
+		FailurePolicy: consumer.FailurePolicy{
+			MaxAttempts:  1,
+			RetryBackoff: 0,
+			DLQ:          nil,
+			OnExhausted:  consumer.ExhaustedActionStop,
+		},
+		AckMode: consumer.AckModeAtLeastOnce,
+	}
+
 	capacityCh := make(chan struct{}, 1)
 	wr := setupWorker(run, reg, fetch, client, capacityCh)
-	ps := getPS(t, reg, subBatch(), runCtx)
+	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
+	require.NoError(t, err, "GetOrCreate should succeed")
 	fetch.PauseTopic("t", errors.New("exhausted"))
 
 	ps.TryEnqueue([]*kgo.Record{
@@ -1362,6 +1323,10 @@ func TestWorkerRunner_BatchPausedAtEntryRecordsFloor(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("worker should dequeue the second batch")
 	}
+
+	assert.Equal(t, calls.Load(), int32(0), "paused batch must not be processed")
+	assert.Nil(t, run.Err(), "skipping a paused batch must not fail the run")
+	assert.Equal(t, len(reg.SnapshotDirtyStates()), 0, "paused batches must not mark the partition dirty")
 
 	require.True(t, fetch.ResumeTopic("t", nil), "resume")
 	require.Equal(t, len(broker.setOffsets), 1, "the batch skip must record a resume floor")

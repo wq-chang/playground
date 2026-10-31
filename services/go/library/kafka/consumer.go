@@ -37,17 +37,15 @@ type PauseInfo = consumer.PauseInfo
 
 // Consumer is the topic subscription and consumption API.
 type Consumer struct {
-	cfg          *config
-	kgoClient    *kgo.Client
-	dlqProducer  DLQProducer
-	log          *slog.Logger
-	router       *consumer.Router
-	fetch        *consumer.FetchController
-	runState     *consumer.RunState
-	registry     *consumer.PartitionRegistry
-	committer    *consumer.Committer
-	dispatcher   *consumer.Dispatcher
-	workerRunner *consumer.WorkerRunner
+	cfg        *config
+	kgoClient  *kgo.Client
+	log        *slog.Logger
+	router     *consumer.Router
+	fetch      *consumer.FetchController
+	runState   *consumer.RunState
+	registry   *consumer.PartitionRegistry
+	committer  *consumer.Committer
+	dispatcher *consumer.Dispatcher
 }
 
 // commitOffsetsSync wraps kgo.Client.CommitOffsetsSync's callback-based API
@@ -158,17 +156,15 @@ func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*
 	}
 
 	return &Consumer{
-		cfg:          cfg,
-		kgoClient:    kgoClient,
-		dlqProducer:  dlqProducer,
-		log:          logger,
-		router:       router,
-		fetch:        fetch,
-		runState:     runState,
-		registry:     registry,
-		committer:    committer,
-		dispatcher:   dispatcher,
-		workerRunner: workerRunner,
+		cfg:        cfg,
+		kgoClient:  kgoClient,
+		log:        logger,
+		router:     router,
+		fetch:      fetch,
+		runState:   runState,
+		registry:   registry,
+		committer:  committer,
+		dispatcher: dispatcher,
 	}, nil
 }
 

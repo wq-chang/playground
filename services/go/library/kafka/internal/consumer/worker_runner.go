@@ -94,8 +94,7 @@ func (wr *WorkerRunner) processRecords(
 	var lastResolved *kgo.Record
 
 	for _, record := range records {
-		if wr.fetch.IsTopicPaused(state.Key().Topic) &&
-			wr.fetch.MarkDroppedIfPaused(state.Key(), record.Offset) {
+		if wr.fetch.DropIfPaused(state.Key(), record.Offset) {
 			continue
 		}
 
@@ -128,16 +127,12 @@ func (wr *WorkerRunner) processRecords(
 				"err", result.Cause,
 			)
 			atLeastOnce := state.Subscription().AckMode == AckModeAtLeastOnce
-			// Remember the failed record before the topic becomes resumable:
-			// ResumeTopic seeks partitions back to their first unresolved
-			// offset so this record is retried.
-			if atLeastOnce {
-				state.MarkUnresolved(record)
-			}
 			wr.fetch.PauseTopic(record.Topic, result.Cause)
-			// Partition state is discarded when Run shuts down, so the
-			// controller floor is the only seek source for a reused Consumer.
-			// PauseTopic must run first: it clears stale floors for the topic.
+			// The state's nextCommitOffset already marks the failed record for
+			// in-run resumes. Record it as a controller floor too: partition
+			// state is discarded on Run shutdown, so the floor is the only seek
+			// source for a reused Consumer. PauseTopic must run first because it
+			// clears stale floors for the topic.
 			if atLeastOnce {
 				wr.fetch.MarkDroppedIfPaused(state.Key(), record.Offset)
 			}
@@ -177,8 +172,7 @@ func (wr *WorkerRunner) processBatch(
 		return
 	}
 
-	if wr.fetch.IsTopicPaused(state.Key().Topic) &&
-		wr.fetch.MarkDroppedIfPaused(state.Key(), records[0].Offset) {
+	if wr.fetch.DropIfPaused(state.Key(), records[0].Offset) {
 		return
 	}
 
@@ -209,17 +203,13 @@ func (wr *WorkerRunner) processBatch(
 		)
 		atLeastOnce := state.Subscription().AckMode == AckModeAtLeastOnce
 		hasUnresolved := resolvedCount < len(records)
-		// Remember the failed record before the topic becomes resumable:
-		// ResumeTopic seeks partitions back to their first unresolved offset
-		// so this record is retried.
-		if atLeastOnce && hasUnresolved {
-			state.MarkUnresolved(records[resolvedCount])
-		}
 		wr.commitResolvedPrefix(state, records, resolvedCount)
 		wr.fetch.PauseTopic(records[0].Topic, cause)
-		// Partition state is discarded when Run shuts down, so the controller
-		// floor is the only seek source for a reused Consumer. PauseTopic must
-		// run first: it clears stale floors for the topic.
+		// The state's nextCommitOffset already marks the failed record for
+		// in-run resumes. Record it as a controller floor too: partition state
+		// is discarded on Run shutdown, so the floor is the only seek source for
+		// a reused Consumer. PauseTopic must run first because it clears stale
+		// floors for the topic.
 		if atLeastOnce && hasUnresolved {
 			wr.fetch.MarkDroppedIfPaused(state.Key(), records[resolvedCount].Offset)
 		}
