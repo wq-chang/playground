@@ -236,7 +236,15 @@ func (fc *FetchController) ForgetAllPartitions() {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 
-	fc.dropped = make(map[Key]int64)
+	// Keep floors for topics that are still durably paused: the topic pause
+	// survives a Run restart, so its dropped-record floors are the only seek
+	// source left after the partition states are cleaned. Floors for any other
+	// topic are stale and are dropped.
+	for key := range fc.dropped {
+		if _, paused := fc.topics[key.Topic]; !paused {
+			delete(fc.dropped, key)
+		}
+	}
 
 	partitions := make(map[string][]int32, len(fc.paused))
 	for key := range fc.paused {

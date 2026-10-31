@@ -236,9 +236,9 @@ func (c *Consumer) PausedTopics() map[string]PauseInfo {
 }
 
 // ResumeTopic clears a durable retry-exhaustion pause and resumes fetching the
-// topic. Each owned partition is first sought back to its first unresolved
-// offset, so the record whose failure paused the topic (and any records skipped
-// while it was paused) is retried. Reprocessing is at-least-once: records after
+// topic. Each owned partition with an unresolved or dropped offset is first
+// sought back to the earliest such offset, so the record whose failure paused
+// the topic (and any records skipped while it was paused) is retried. Reprocessing is at-least-once: records after
 // the last commit may be delivered again. It is safe to call from any goroutine
 // and returns true when a pause was removed.
 //

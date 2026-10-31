@@ -438,3 +438,17 @@ func TestFetchController_ForgetPartitionsClearsDroppedFloors(t *testing.T) {
 	assert.Equal(t, broker.snapshotCalls(), []string{"pause-topic:t", "resume-part:t:0", "resume-topic:t"},
 		"the forgotten floor must not be seeked")
 }
+
+func TestFetchController_ForgetAllPartitionsKeepsFloorsForPausedTopics(t *testing.T) {
+	broker := newFetchBrokerStub()
+	fc := consumer.NewFetchController(time.Now, broker)
+	fc.PauseTopic("t", errors.New("exhausted"))
+	fc.MarkDroppedIfPaused(consumer.Key{Topic: "t", Partition: 0}, 7)
+
+	fc.ForgetAllPartitions()
+
+	require.True(t, fc.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "a still-paused topic must keep its dropped floor across run shutdown")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}},
+		"seek to the kept floor")
+}

@@ -94,7 +94,8 @@ func (wr *WorkerRunner) processRecords(
 	var lastResolved *kgo.Record
 
 	for _, record := range records {
-		if wr.fetch.IsTopicPaused(state.Key().Topic) {
+		if wr.fetch.IsTopicPaused(state.Key().Topic) &&
+			wr.fetch.MarkDroppedIfPaused(state.Key(), record.Offset) {
 			continue
 		}
 
@@ -169,7 +170,8 @@ func (wr *WorkerRunner) processBatch(
 		return
 	}
 
-	if wr.fetch.IsTopicPaused(state.Key().Topic) {
+	if wr.fetch.IsTopicPaused(state.Key().Topic) &&
+		wr.fetch.MarkDroppedIfPaused(state.Key(), records[0].Offset) {
 		return
 	}
 

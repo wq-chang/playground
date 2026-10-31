@@ -212,8 +212,9 @@ func (s *PartitionState) MarkUnresolved(record *kgo.Record) {
 // at-least-once. It is the offset a resumed consumer must seek back to in order
 // to retry the record whose failure paused the topic. The epoch is the record's
 // epoch; callers that do not know the next record's epoch should seek with
-// epoch -1. At-most-once returns false: its records are committed before
-// handling and must never be replayed.
+// epoch -1. At-most-once returns false for handled records because they are
+// committed before processing and must never be replayed; records dropped
+// before their commit are still covered by the dispatcher's dropped floor.
 func (s *PartitionState) NextOffset() (kgo.EpochOffset, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

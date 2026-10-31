@@ -871,3 +871,37 @@ func TestConsumer_ResumeTopicSeeksStatelessDroppedPartition(t *testing.T) {
 	want := map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}}
 	assert.Equal(t, stub.setOffsets[0], want, "seek to the first dropped record without a state")
 }
+
+func TestConsumer_ResumeTopicSeeksFailedAndDroppedPartitions(t *testing.T) {
+	stub := &stubFetchClient{}
+	c := newTestConsumer(t, stub)
+
+	key := consumer.Key{Topic: "t", Partition: 0}
+	sub := consumer.Subscription{
+		Topic:         "t",
+		Handler:       func(context.Context, *kgo.Record) error { return nil },
+		BatchHandler:  nil,
+		FailurePolicy: consumer.FailurePolicy{MaxAttempts: 1, RetryBackoff: 0, DLQ: nil, OnExhausted: consumer.ExhaustedActionStop},
+		AckMode:       consumer.AckModeAtLeastOnce,
+	}
+	state, _, err := c.registry.GetOrCreate(context.Background(), key, sub, 10)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	state.MarkUnresolved(&kgo.Record{Topic: "t", Partition: 0, Offset: 42, LeaderEpoch: 0})
+
+	c.fetch.PauseTopic("t", errors.New("exhausted"))
+	require.True(t, c.fetch.MarkDroppedIfPaused(consumer.Key{Topic: "t", Partition: 1}, 7),
+		"sibling partition drop is recorded without a state")
+
+	require.True(t, c.ResumeTopic("t"), "resume removes the pause")
+
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	require.Equal(t, len(stub.setOffsets), 1, "resume must seek once")
+	want := map[string]map[int32]kgo.EpochOffset{
+		"t": {
+			0: {Epoch: -1, Offset: 42},
+			1: {Epoch: -1, Offset: 7},
+		},
+	}
+	assert.Equal(t, stub.setOffsets[0], want, "failed partition and stateless sibling must both be seeked")
+}

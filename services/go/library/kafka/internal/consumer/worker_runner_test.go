@@ -1254,3 +1254,28 @@ func TestWorkerRunner_PauseMarksUnresolvedOffset(t *testing.T) {
 	require.True(t, ok, "failed record must be marked for resume")
 	assert.Equal(t, next.Offset, int64(7), "seek offset points at the failed record")
 }
+
+func TestWorkerRunner_PausedAtEntryKeepsSeekTarget(t *testing.T) {
+	run, runCtx, reg, fetch, _, client := startWorker(t)
+	defer stopWorker(run)
+
+	capacityCh := make(chan struct{}, 1)
+	wr := setupWorker(run, reg, fetch, client, capacityCh)
+	ps := getPS(t, reg, subAck(consumer.AckModeAtLeastOnce), runCtx)
+	ps.TryEnqueue([]*kgo.Record{
+		{Topic: "t", Partition: 0, Offset: 5, LeaderEpoch: 0},
+		{Topic: "t", Partition: 0, Offset: 6, LeaderEpoch: 0},
+	})
+	fetch.PauseTopic("t", errors.New("exhausted"))
+	wr.Start(ps)
+
+	select {
+	case <-capacityCh:
+	case <-time.After(time.Second):
+		t.Fatal("worker should dequeue the batch")
+	}
+
+	next, ok := ps.NextOffset()
+	require.True(t, ok, "skipped records must retain a seek target")
+	assert.Equal(t, next.Offset, int64(5), "seek target is the first enqueued record")
+}

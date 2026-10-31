@@ -641,5 +641,5 @@ func TestPartitionState_NextOffset_AtMostOnce(t *testing.T) {
 	assert.Equal(t, enqueued, 1, "enqueue")
 
 	_, ok := ps.NextOffset()
-	assert.False(t, ok, "at-most-once records are committed before handling and must never be replayed")
+	assert.False(t, ok, "handled at-most-once records must never be replayed")
 }
