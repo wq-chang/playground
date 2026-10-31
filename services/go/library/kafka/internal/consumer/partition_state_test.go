@@ -617,3 +617,29 @@ func TestPartitionState_MarkStopped_WhenAlreadyStopped(t *testing.T) {
 		t.Fatal("Done channel should be closed after MarkStopped")
 	}
 }
+
+func TestPartitionState_TryEnqueue_InitializesNextOffset(t *testing.T) {
+	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, testSubscription(), 10)
+
+	enqueued, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: 9, LeaderEpoch: 0}})
+	assert.Equal(t, enqueued, 1, "enqueue")
+
+	next, ok := ps.NextOffset()
+	assert.True(t, ok, "first queued record must be the seek fallback")
+	assert.Equal(t, next.Offset, int64(9), "seek points at the first queued record")
+
+	_, dirty := ps.SnapshotDirtyOffset()
+	assert.False(t, dirty, "initializing the offset must not mark the partition dirty")
+}
+
+func TestPartitionState_NextOffset_AtMostOnce(t *testing.T) {
+	sub := testSubscription()
+	sub.AckMode = consumer.AckModeAtMostOnce
+	ps := consumer.NewPartitionState(context.Background(), testlogger.NewLogger(), consumer.Key{Topic: "t", Partition: 0}, sub, 10)
+
+	enqueued, _ := ps.TryEnqueue([]*kgo.Record{{Topic: "t", Offset: 9, LeaderEpoch: 0}})
+	assert.Equal(t, enqueued, 1, "enqueue")
+
+	_, ok := ps.NextOffset()
+	assert.False(t, ok, "at-most-once records are committed before handling and must never be replayed")
+}

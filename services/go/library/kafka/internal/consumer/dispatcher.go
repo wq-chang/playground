@@ -79,8 +79,13 @@ func (d *Dispatcher) Dispatch(
 
 		for _, cursor := range pending {
 			if d.fetch.IsTopicPaused(cursor.batch.Key.Topic) {
-				progressed = true
-				continue
+				first := cursor.batch.Records[cursor.next]
+				if d.fetch.MarkDroppedIfPaused(cursor.batch.Key, first.Offset) {
+					progressed = true
+					continue
+				}
+				// A concurrent ResumeTopic cleared the pause: deliver the
+				// records instead of dropping them into a gap.
 			}
 
 			state, created, err := d.registry.GetOrCreate(
@@ -131,8 +136,13 @@ func (d *Dispatcher) groupByPartition(records []*kgo.Record) ([]PartitionBatch, 
 	batches := make([]PartitionBatch, 0)
 
 	for _, record := range records {
+		key := Key{Topic: record.Topic, Partition: record.Partition}
 		if _, paused := pausedTopics[record.Topic]; paused {
-			continue
+			if d.fetch.MarkDroppedIfPaused(key, record.Offset) {
+				continue
+			}
+			// A concurrent ResumeTopic cleared the pause: include the record
+			// so it is not dropped past the seek target.
 		}
 
 		subscription, ok := subscriptions[record.Topic]
@@ -140,7 +150,6 @@ func (d *Dispatcher) groupByPartition(records []*kgo.Record) ([]PartitionBatch, 
 			return nil, fmt.Errorf("failed to map topic to subscription: %s", record.Topic)
 		}
 
-		key := Key{Topic: record.Topic, Partition: record.Partition}
 		index, ok := indexByKey[key]
 		if !ok {
 			index = len(batches)

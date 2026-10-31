@@ -386,3 +386,55 @@ func TestFetchController_PausedTopics(t *testing.T) {
 	fc.PauseTopic("topic-b", cause)
 	assert.Equal(t, len(snap), 1, "old snapshot is immutable")
 }
+
+func TestFetchController_MarkDroppedIfPaused(t *testing.T) {
+	broker := newFetchBrokerStub()
+	fc := consumer.NewFetchController(time.Now, broker)
+	key := consumer.Key{Topic: "t", Partition: 0}
+
+	assert.False(t, fc.MarkDroppedIfPaused(key, 7), "unpaused topic must not record a drop")
+
+	fc.PauseTopic("t", errors.New("exhausted"))
+	assert.True(t, fc.MarkDroppedIfPaused(key, 9), "paused topic records the drop")
+	assert.True(t, fc.MarkDroppedIfPaused(key, 7), "smaller offset is accepted")
+	assert.True(t, fc.MarkDroppedIfPaused(key, 8), "larger offset is ignored")
+
+	assert.True(t, fc.ResumeTopic("t", nil), "resume")
+	assert.Equal(t, broker.snapshotCalls(), []string{"pause-topic:t", "set-offsets", "resume-topic:t"},
+		"the dropped floor must be seeked before the resume")
+	require.Equal(t, len(broker.setOffsets), 1, "one seek")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}},
+		"seek to the earliest dropped offset")
+}
+
+func TestFetchController_ResumeTopicMergesDroppedFloors(t *testing.T) {
+	broker := newFetchBrokerStub()
+	fc := consumer.NewFetchController(time.Now, broker)
+	fc.PauseTopic("t", errors.New("exhausted"))
+	fc.MarkDroppedIfPaused(consumer.Key{Topic: "t", Partition: 0}, 7)
+	fc.MarkDroppedIfPaused(consumer.Key{Topic: "t", Partition: 1}, 3)
+
+	offsets := map[string]map[int32]kgo.EpochOffset{
+		"t": {0: {Epoch: -1, Offset: 5}}, // state-derived offset is earlier than the floor
+	}
+	assert.True(t, fc.ResumeTopic("t", offsets), "resume")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{
+		"t": {
+			0: {Epoch: -1, Offset: 5},
+			1: {Epoch: -1, Offset: 3},
+		},
+	}, "merge by minimum offset")
+}
+
+func TestFetchController_ForgetPartitionsClearsDroppedFloors(t *testing.T) {
+	broker := newFetchBrokerStub()
+	fc := consumer.NewFetchController(time.Now, broker)
+	fc.PauseTopic("t", errors.New("exhausted"))
+	fc.MarkDroppedIfPaused(consumer.Key{Topic: "t", Partition: 0}, 7)
+
+	fc.ForgetPartitions(map[string][]int32{"t": {0}})
+
+	assert.True(t, fc.ResumeTopic("t", nil), "resume")
+	assert.Equal(t, broker.snapshotCalls(), []string{"pause-topic:t", "resume-part:t:0", "resume-topic:t"},
+		"the forgotten floor must not be seeked")
+}

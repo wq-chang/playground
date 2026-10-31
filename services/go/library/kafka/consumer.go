@@ -241,6 +241,13 @@ func (c *Consumer) PausedTopics() map[string]PauseInfo {
 // while it was paused) is retried. Reprocessing is at-least-once: records after
 // the last commit may be delivered again. It is safe to call from any goroutine
 // and returns true when a pause was removed.
+//
+// The seek is best-effort: if a partition is revoked or re-assigned
+// concurrently, kgo drops the seek and that partition restarts from its
+// committed offset (at or before the failed record). The seek also briefly
+// restarts kgo's consumer session, so avoid calling this on a hot path. If
+// another partition fails concurrently, the topic may be paused again
+// immediately after a successful resume.
 func (c *Consumer) ResumeTopic(topic string) bool {
 	if !c.fetch.IsTopicPaused(topic) {
 		return false

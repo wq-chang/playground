@@ -22,6 +22,7 @@ func TestFetchController_IsSoleOwnerOfKgoPauseCalls(t *testing.T) {
 		"ResumeFetchTopics",
 		"PauseFetchPartitions",
 		"ResumeFetchPartitions",
+		"SetOffsets",
 	}
 
 	// Scan this package and the public kafka package one level up.

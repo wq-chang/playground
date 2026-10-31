@@ -3,6 +3,7 @@ package consumer_test
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -608,4 +609,24 @@ func TestDispatcher_Dispatch_PartialEnqueue_NoRecordLoss(t *testing.T) {
 	defer emptyCancel()
 	_, ok = state.Dequeue(emptyCtx)
 	assert.False(t, ok, "queue should be empty after all records are drained")
+}
+
+func TestDispatcher_PausedTopicRecordsDroppedOffset(t *testing.T) {
+	router := consumer.NewRouter(func(...string) {})
+	broker := newFetchBrokerStub()
+	fetch := consumer.NewFetchController(time.Now, broker)
+	registry := consumer.NewPartitionRegistry(testlogger.NewLogger())
+	require.NoError(t, router.Register(sub("t")), "register subscription")
+	fetch.PauseTopic("t", errors.New("exhausted"))
+
+	d := consumer.NewDispatcher(router, fetch, registry, func(*consumer.PartitionState) {}, 64, make(chan struct{}, 1))
+	require.NoError(t, d.Dispatch(context.Background(), context.Background(), []*kgo.Record{
+		makeRecord("t", 0, 5),
+		makeRecord("t", 0, 6),
+	}), "dispatch")
+
+	require.True(t, fetch.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "dropped records must be seeked")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 5}}},
+		"seek to the first dropped record")
 }

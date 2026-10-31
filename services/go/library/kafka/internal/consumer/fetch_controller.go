@@ -53,6 +53,7 @@ type FetchController struct {
 	now      func() time.Time
 	topics   map[string]PauseInfo
 	paused   map[Key]bool
+	dropped  map[Key]int64
 	mu       sync.Mutex
 }
 
@@ -62,6 +63,7 @@ func NewFetchController(now func() time.Time, broker fetchPauser) *FetchControll
 	fc := &FetchController{
 		topics:   make(map[string]PauseInfo),
 		paused:   make(map[Key]bool),
+		dropped:  make(map[Key]int64),
 		broker:   broker,
 		now:      now,
 		snapshot: gsync.Value[map[string]PauseInfo]{},
@@ -114,7 +116,9 @@ func (fc *FetchController) ForgetPartitions(partitions map[string][]int32) {
 
 	for topic, ids := range partitions {
 		for _, id := range ids {
-			delete(fc.paused, Key{Topic: topic, Partition: id})
+			key := Key{Topic: topic, Partition: id}
+			delete(fc.paused, key)
+			delete(fc.dropped, key)
 		}
 	}
 	fc.broker.ResumeFetchPartitions(partitions)
@@ -135,6 +139,11 @@ func (fc *FetchController) PauseTopic(topic string, cause error) bool {
 
 	fc.topics[topic] = PauseInfo{Cause: cause, PausedAt: fc.now()}
 	fc.snapshot.Store(maps.Clone(fc.topics))
+	for key := range fc.dropped {
+		if key.Topic == topic {
+			delete(fc.dropped, key)
+		}
+	}
 	fc.resumeTopicPartitionsLocked(topic)
 	fc.broker.PauseFetchTopics(topic)
 	return true
@@ -142,16 +151,40 @@ func (fc *FetchController) PauseTopic(topic string, cause error) bool {
 
 // ResumeTopic clears a durable topic pause. Before resuming, it rewinds the
 // given partition offsets in kgo so the record whose failure paused the topic
-// is retried. The seek happens while the topic is still paused, so no fetch can
-// race it. The caller supplies epoch -1 offsets because the next record's
-// epoch is not known; -1 disables kgo's truncation check and is the safe choice
-// for a rewind. Returns true when a pause was removed.
+// is retried. Partitions whose records were dropped while the topic was paused
+// but that have no tracked state are included from the dropped-offset floors.
+// The seek happens while the topic is still paused, so no fetch can race it.
+// The caller supplies epoch -1 offsets because the next record's epoch is not
+// known; -1 disables kgo's truncation check and is the safe choice for a
+// rewind.
+//
+// kgo documents SetOffsets as unsupported concurrent with a rebalance or a
+// commit; this call is therefore best-effort. If the partition is revoked or
+// re-assigned concurrently, kgo drops the seek and the partition restarts from
+// the committed offset, which is still at or before the failed record. Returns
+// true when a pause was removed.
 func (fc *FetchController) ResumeTopic(topic string, offsets map[string]map[int32]kgo.EpochOffset) bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 
 	if _, ok := fc.topics[topic]; !ok {
 		return false
+	}
+
+	for key, offset := range fc.dropped {
+		if key.Topic != topic {
+			continue
+		}
+		if offsets == nil {
+			offsets = make(map[string]map[int32]kgo.EpochOffset)
+		}
+		if offsets[topic] == nil {
+			offsets[topic] = make(map[int32]kgo.EpochOffset)
+		}
+		if cur, ok := offsets[topic][key.Partition]; !ok || offset < cur.Offset {
+			offsets[topic][key.Partition] = kgo.EpochOffset{Epoch: -1, Offset: offset}
+		}
+		delete(fc.dropped, key)
 	}
 
 	if len(offsets) > 0 {
@@ -161,6 +194,25 @@ func (fc *FetchController) ResumeTopic(topic string, offsets map[string]map[int3
 	delete(fc.topics, topic)
 	fc.snapshot.Store(maps.Clone(fc.topics))
 	fc.broker.ResumeFetchTopics(topic)
+	return true
+}
+
+// MarkDroppedIfPaused records the earliest record offset skipped because its
+// topic was paused, and reports whether the topic is still paused. It returns
+// false when a concurrent ResumeTopic already cleared the pause; the caller
+// must then keep the record instead of dropping it. Taking the controller lock
+// makes the drop decision and the resume mutually exclusive: a record is either
+// recorded for the seek or delivered, never silently lost in between.
+func (fc *FetchController) MarkDroppedIfPaused(key Key, offset int64) bool {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+
+	if !fc.isTopicPausedLocked(key.Topic) {
+		return false
+	}
+	if cur, ok := fc.dropped[key]; !ok || offset < cur {
+		fc.dropped[key] = offset
+	}
 	return true
 }
 
@@ -183,6 +235,8 @@ func (fc *FetchController) PausedTopics() map[string]PauseInfo {
 func (fc *FetchController) ForgetAllPartitions() {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+
+	fc.dropped = make(map[Key]int64)
 
 	partitions := make(map[string][]int32, len(fc.paused))
 	for key := range fc.paused {

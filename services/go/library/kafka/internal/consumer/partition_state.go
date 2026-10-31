@@ -129,6 +129,12 @@ func (s *PartitionState) TryEnqueue(records []*kgo.Record) (int, int) {
 	// The default branch exists only as defense against future bugs.
 	select {
 	case s.queue <- records:
+		// Remember the first record ever queued: a partition paused before it
+		// resolves anything still knows where to seek on resume. This is the
+		// first unresolved offset until AdvanceCommitOffset moves it.
+		if s.nextCommitOffset.Offset < 0 && len(records) > 0 {
+			s.nextCommitOffset = kgo.EpochOffset{Epoch: records[0].LeaderEpoch, Offset: records[0].Offset}
+		}
 		s.bufferedRecords += len(records)
 		return len(records), s.bufferedRecords
 	default:
@@ -202,15 +208,17 @@ func (s *PartitionState) MarkUnresolved(record *kgo.Record) {
 }
 
 // NextOffset returns the offset of the first record that has not been
-// resolved, when the partition is still accepting work. It is the offset a
-// resumed consumer must seek back to in order to retry the record whose
-// failure paused the topic. The epoch is the record's epoch; callers that do
-// not know the next record's epoch should seek with epoch -1.
+// resolved, when the partition is still accepting work and the subscription is
+// at-least-once. It is the offset a resumed consumer must seek back to in order
+// to retry the record whose failure paused the topic. The epoch is the record's
+// epoch; callers that do not know the next record's epoch should seek with
+// epoch -1. At-most-once returns false: its records are committed before
+// handling and must never be replayed.
 func (s *PartitionState) NextOffset() (kgo.EpochOffset, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if !s.accepting {
+	if !s.accepting || s.subscription.AckMode == AckModeAtMostOnce {
 		return kgo.EpochOffset{}, false
 	}
 
@@ -241,6 +249,9 @@ func (s *PartitionState) AdvanceCommitOffset(record *kgo.Record) bool {
 
 	s.nextCommitOffset = nextOffset
 	s.dirty = true
+	if s.resumeOffset.Offset >= 0 && s.resumeOffset.Offset < nextOffset.Offset {
+		s.resumeOffset = kgo.EpochOffset{Epoch: -1, Offset: -1}
+	}
 	return true
 }
 
