@@ -20,16 +20,19 @@ import (
 // and mirrors the paused sets that kgo would maintain.
 type fetchBrokerStub struct {
 	onPause func() // invoked before a partition pause is recorded (test hook)
-	calls   []string
 	topics  map[string]bool
 	parts   map[consumer.Key]bool
+	calls   []string
 	mu      sync.Mutex
 }
 
 func newFetchBrokerStub() *fetchBrokerStub {
 	return &fetchBrokerStub{
-		topics: make(map[string]bool),
-		parts:  make(map[consumer.Key]bool),
+		onPause: nil,
+		calls:   nil,
+		topics:  make(map[string]bool),
+		parts:   make(map[consumer.Key]bool),
+		mu:      sync.Mutex{},
 	}
 }
 

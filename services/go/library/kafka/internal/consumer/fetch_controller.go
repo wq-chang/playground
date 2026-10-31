@@ -48,9 +48,9 @@ type FetchController struct {
 	snapshot gsync.Value[map[string]PauseInfo]
 	broker   fetchPauser
 	now      func() time.Time
-	mu       sync.Mutex
 	topics   map[string]PauseInfo
 	paused   map[Key]bool
+	mu       sync.Mutex
 }
 
 // NewFetchController creates the controller with an injectable clock and the
@@ -62,6 +62,7 @@ func NewFetchController(now func() time.Time, broker fetchPauser) *FetchControll
 		broker:   broker,
 		now:      now,
 		snapshot: gsync.Value[map[string]PauseInfo]{},
+		mu:       sync.Mutex{},
 	}
 	fc.snapshot.Store(map[string]PauseInfo{})
 	return fc

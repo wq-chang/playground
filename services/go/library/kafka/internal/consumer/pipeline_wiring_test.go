@@ -1,7 +1,7 @@
 // Package consumer_test contains in-process wiring tests for the consumer
 // pipeline.
 //
-// These tests assemble the real pipeline components (Router, PauseRegistry,
+// These tests assemble the real pipeline components (Router, FetchController,
 // PartitionRegistry, Committer, WorkerRunner, Dispatcher) exactly as
 // kafka/consumer.go does in production, but with every broker-facing seam
 // stubbed: records are dispatched directly into the pipeline, offset commits
@@ -62,7 +62,7 @@ type stubBrokerClient struct {
 }
 
 func newStubBrokerClient() *stubBrokerClient {
-	return &stubBrokerClient{fetchBrokerStub: newFetchBrokerStub()}
+	return &stubBrokerClient{fetchBrokerStub: newFetchBrokerStub(), addedTopics: nil, mu: sync.Mutex{}}
 }
 
 // AddConsumeTopics implements the addTopics hook consumed by Router.

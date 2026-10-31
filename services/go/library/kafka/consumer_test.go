@@ -381,6 +381,7 @@ func TestConsumer_OnPartitionsRevoked_CommitsSelectedOffsets(t *testing.T) {
 		pausedParts:   nil,
 		resumedParts:  nil,
 		pausedTopics:  nil,
+		resumedTopics: nil,
 		committed:     nil,
 		mu:            sync.Mutex{},
 	}
@@ -413,6 +414,7 @@ func TestConsumer_OnPartitionsRevoked_FailsRunOnCommitError(t *testing.T) {
 		pausedParts:   nil,
 		resumedParts:  nil,
 		pausedTopics:  nil,
+		resumedTopics: nil,
 		committed:     nil,
 		mu:            sync.Mutex{},
 	}
@@ -428,7 +430,7 @@ func TestConsumer_OnPartitionsRevoked_FailsRunOnCommitError(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsRevoked_WaitsForDrainBeforeCommit(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	key := consumer.Key{Topic: "t", Partition: 0}
@@ -459,7 +461,7 @@ func TestConsumer_OnPartitionsRevoked_WaitsForDrainBeforeCommit(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsLost_DropsSelectedOffsets(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	addTestPartition(t, c, "topic-a", 1, 5, 4, true)
@@ -488,7 +490,7 @@ func TestConsumer_OnPartitionsLost_DropsSelectedOffsets(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsRevoked_UsesCallbackContextForFinalCommit(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	addTestPartition(t, c, "t", 0, 5, 4, true)
@@ -507,7 +509,7 @@ func TestConsumer_OnPartitionsRevoked_UsesCallbackContextForFinalCommit(t *testi
 }
 
 func TestConsumer_OnPartitionsRevoked_StopsWaitingWhenContextCancelled(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	// Create a partition state that blocks on drain (not stopped, not closed).
