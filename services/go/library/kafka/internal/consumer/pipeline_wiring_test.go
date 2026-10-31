@@ -90,6 +90,7 @@ func setupIntegration(t *testing.T, cl consumer.OffsetClient) (
 	*consumer.Committer,
 	*consumer.FetchController,
 	*consumer.Dispatcher,
+	*fetchBrokerStub,
 ) {
 	t.Helper()
 
@@ -123,14 +124,14 @@ func setupIntegration(t *testing.T, cl consumer.OffsetClient) (
 
 	dispatcher := consumer.NewDispatcher(router, fetch, registry, wr.Start, 64, capacityCh)
 
-	return run, router, registry, committer, fetch, dispatcher
+	return run, router, registry, committer, fetch, dispatcher, client.fetchBrokerStub
 }
 
 // TestIntegration_FullPipeline_Success dispatches records, verifies handler
 // invocation and offset commit through the full pipeline.
 func TestPipeline_FullRun_Success(t *testing.T) {
 	cl := &offsetRecorder{}
-	run, router, registry, committer, _, dis := setupIntegration(t, cl)
+	run, router, registry, committer, _, dis, _ := setupIntegration(t, cl)
 
 	var handled atomic.Int32
 	handler := func(_ context.Context, _ *kgo.Record) error {
@@ -193,7 +194,7 @@ func TestPipeline_FullRun_Success(t *testing.T) {
 // pauses the topic and stops processing.
 func TestPipeline_ExhaustionPausesTopic(t *testing.T) {
 	cl := &offsetRecorder{}
-	run, router, registry, committer, fetch, dis := setupIntegration(t, cl)
+	run, router, registry, committer, fetch, dis, _ := setupIntegration(t, cl)
 
 	var handled atomic.Int32
 	handler := func(_ context.Context, _ *kgo.Record) error {
@@ -238,18 +239,27 @@ func TestPipeline_ExhaustionPausesTopic(t *testing.T) {
 // TestIntegration_BackpressureCycle verifies the pause → drain → resume cycle.
 func TestPipeline_BackpressureCycle(t *testing.T) {
 	cl := &offsetRecorder{}
-	run, router, registry, committer, _, dis := setupIntegration(t, cl)
+	run, router, registry, committer, _, dis, broker := setupIntegration(t, cl)
 
+	var handled atomic.Int32
 	require.NoError(t, router.Register(consumer.Subscription{
-		Topic:         "a",
-		Handler:       func(_ context.Context, _ *kgo.Record) error { time.Sleep(5 * time.Millisecond); return nil },
+		Topic: "a",
+		Handler: func(_ context.Context, _ *kgo.Record) error {
+			handled.Add(1)
+			time.Sleep(5 * time.Millisecond)
+			return nil
+		},
 		BatchHandler:  nil,
 		FailurePolicy: consumer.FailurePolicy{MaxAttempts: 1, RetryBackoff: 0, DLQ: nil, OnExhausted: consumer.ExhaustedActionStop},
 		AckMode:       consumer.AckModeAtLeastOnce,
 	}), "Register a should succeed")
 	require.NoError(t, router.Register(consumer.Subscription{
-		Topic:         "b",
-		Handler:       func(_ context.Context, _ *kgo.Record) error { time.Sleep(5 * time.Millisecond); return nil },
+		Topic: "b",
+		Handler: func(_ context.Context, _ *kgo.Record) error {
+			handled.Add(1)
+			time.Sleep(5 * time.Millisecond)
+			return nil
+		},
 		BatchHandler:  nil,
 		FailurePolicy: consumer.FailurePolicy{MaxAttempts: 1, RetryBackoff: 0, DLQ: nil, OnExhausted: consumer.ExhaustedActionStop},
 		AckMode:       consumer.AckModeAtLeastOnce,
@@ -273,13 +283,23 @@ func TestPipeline_BackpressureCycle(t *testing.T) {
 	require.NoError(t, dis.Dispatch(context.Background(), runCtx, records),
 		"Dispatch should succeed without error")
 
-	// Verify all records were processed through backpressure cycle.
 	require.True(t, waitFor(30*time.Second, func() bool {
+		return handled.Load() == int32(nRecords)
+	}), "all records should be processed through the backpressure cycle")
+
+	require.GreaterOrEqual(t, broker.partitionPauseCount(), 1, "backpressure should pause at least once")
+	assert.False(t, broker.isPartitionPaused(consumer.Key{Topic: "a", Partition: 0}),
+		"partition a should be resumed after drain")
+	assert.False(t, broker.isPartitionPaused(consumer.Key{Topic: "b", Partition: 0}),
+		"partition b should be resumed after drain")
+
+	// Verify the commit loop ran.
+	require.True(t, waitFor(2*time.Second, func() bool {
 		cl.mu.Lock()
 		committed := len(cl.committed)
 		cl.mu.Unlock()
 		return committed > 0
-	}), "should have committed offsets after processing all records under backpressure")
+	}), "should have committed offsets after processing all records")
 
 	// BeginClosingAll drains partition states so run.Wait() can return.
 	registry.BeginClosingAll()
@@ -291,7 +311,7 @@ func TestPipeline_BackpressureCycle(t *testing.T) {
 
 func TestPipeline_DispatchDoesNotBlockOtherPartitions(t *testing.T) {
 	cl := &offsetRecorder{}
-	_, router, _, _, _, dis := setupIntegration(t, cl)
+	_, router, _, _, _, dis, _ := setupIntegration(t, cl)
 
 	require.NoError(t, router.Register(consumer.Subscription{
 		Topic:         "a",
@@ -327,7 +347,7 @@ func TestPipeline_DispatchDoesNotBlockOtherPartitions(t *testing.T) {
 
 func TestPipeline_ShutdownFlushesRemaining(t *testing.T) {
 	cl := &offsetRecorder{}
-	run, router, registry, committer, _, dis := setupIntegration(t, cl)
+	run, router, registry, committer, _, dis, _ := setupIntegration(t, cl)
 
 	var handled atomic.Int32
 	handler := func(_ context.Context, _ *kgo.Record) error {
@@ -382,7 +402,7 @@ func TestPipeline_ShutdownFlushesRemaining(t *testing.T) {
 // lifecycle, causing Wait() to hang forever after a fatal error. See C1/H1 in todo.md.
 func TestPipeline_FatalErrorDoesNotDeadlock(t *testing.T) {
 	cl := &offsetRecorder{}
-	run, router, registry, committer, _, dis := setupIntegration(t, cl)
+	run, router, registry, committer, _, dis, _ := setupIntegration(t, cl)
 
 	var handled atomic.Int32
 	handler := func(_ context.Context, _ *kgo.Record) error {
@@ -454,7 +474,7 @@ func TestPipeline_FatalErrorDoesNotDeadlock(t *testing.T) {
 // assembly must fail the run and still complete shutdown without hanging.
 func TestPipeline_CommitLoopFailureFailsRun(t *testing.T) {
 	commitErr := errors.New("simulated commit rejection")
-	run, router, registry, committer, _, dis := setupIntegration(t, &failingOffsetClient{err: commitErr})
+	run, router, registry, committer, _, dis, _ := setupIntegration(t, &failingOffsetClient{err: commitErr})
 
 	var handled atomic.Int32
 	handler := func(_ context.Context, _ *kgo.Record) error {

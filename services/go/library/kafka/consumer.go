@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -228,10 +229,10 @@ func (c *Consumer) AddBatchTopic(topic string, handler BatchHandler) error {
 	return c.AddSubscription(newDefaultBatchSubscription(topic, handler, c.cfg.defaultAckMode))
 }
 
-// PausedTopics returns an immutable snapshot of the topics currently paused
-// after retry exhaustion or DLQ failure, keyed by topic.
+// PausedTopics returns a copy of the topics currently paused after retry
+// exhaustion or DLQ failure, keyed by topic. The caller may modify the map.
 func (c *Consumer) PausedTopics() map[string]PauseInfo {
-	return c.fetch.PausedTopics()
+	return maps.Clone(c.fetch.PausedTopics())
 }
 
 // ResumeTopic clears a durable retry-exhaustion pause and resumes fetching the

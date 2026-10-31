@@ -234,6 +234,7 @@ func TestConsumer_NormalizesOnRegister(t *testing.T) {
 type stubFetchClient struct {
 	commitErr     error
 	commitBlockCh chan struct{}
+	onResume      func()
 	pausedParts   []map[string][]int32
 	resumedParts  []map[string][]int32
 	pausedTopics  []string
@@ -250,6 +251,9 @@ func (s *stubFetchClient) PauseFetchPartitions(partitions map[string][]int32) ma
 }
 
 func (s *stubFetchClient) ResumeFetchPartitions(partitions map[string][]int32) {
+	if s.onResume != nil {
+		s.onResume() // run before taking the lock to avoid self-deadlock
+	}
 	s.mu.Lock()
 	s.resumedParts = append(s.resumedParts, partitions)
 	s.mu.Unlock()
@@ -378,6 +382,7 @@ func TestConsumer_OnPartitionsRevoked_CommitsSelectedOffsets(t *testing.T) {
 	stub := &stubFetchClient{
 		commitErr:     nil,
 		commitBlockCh: nil,
+		onResume:      nil,
 		pausedParts:   nil,
 		resumedParts:  nil,
 		pausedTopics:  nil,
@@ -411,6 +416,7 @@ func TestConsumer_OnPartitionsRevoked_FailsRunOnCommitError(t *testing.T) {
 	stub := &stubFetchClient{
 		commitErr:     errors.New("commit failed"),
 		commitBlockCh: nil,
+		onResume:      nil,
 		pausedParts:   nil,
 		resumedParts:  nil,
 		pausedTopics:  nil,
@@ -430,7 +436,7 @@ func TestConsumer_OnPartitionsRevoked_FailsRunOnCommitError(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsRevoked_WaitsForDrainBeforeCommit(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	key := consumer.Key{Topic: "t", Partition: 0}
@@ -461,7 +467,7 @@ func TestConsumer_OnPartitionsRevoked_WaitsForDrainBeforeCommit(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsLost_DropsSelectedOffsets(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	addTestPartition(t, c, "topic-a", 1, 5, 4, true)
@@ -490,7 +496,7 @@ func TestConsumer_OnPartitionsLost_DropsSelectedOffsets(t *testing.T) {
 }
 
 func TestConsumer_OnPartitionsRevoked_UsesCallbackContextForFinalCommit(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	addTestPartition(t, c, "t", 0, 5, 4, true)
@@ -509,7 +515,7 @@ func TestConsumer_OnPartitionsRevoked_UsesCallbackContextForFinalCommit(t *testi
 }
 
 func TestConsumer_OnPartitionsRevoked_StopsWaitingWhenContextCancelled(t *testing.T) {
-	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
+	stub := &stubFetchClient{commitErr: nil, commitBlockCh: nil, onResume: nil, pausedParts: nil, resumedParts: nil, pausedTopics: nil, resumedTopics: nil, committed: nil, mu: sync.Mutex{}}
 	c := newTestConsumer(t, stub)
 
 	// Create a partition state that blocks on drain (not stopped, not closed).
@@ -735,4 +741,54 @@ func TestConsumer_Run_ExternalClientClose_ReturnsCleanSignal(t *testing.T) {
 	}
 	assert.SliceContains(t, msgs, "consumer stopped: client closed while running",
 		"external close should be signaled with a clean, logged stop")
+}
+
+func TestConsumer_PausedTopicsReturnsCopy(t *testing.T) {
+	kgoClient := newTestKgoClient(t)
+	cfg := newConfig([]string{"localhost:9092"}, "test-group")
+	c, err := newConsumer(cfg, kgoClient, nil)
+	require.NoError(t, err, "newConsumer should succeed")
+
+	c.fetch.PauseTopic("t", errors.New("boom"))
+	snap := c.PausedTopics()
+	delete(snap, "t")
+
+	assert.True(t, c.fetch.IsTopicPaused("t"), "mutating the public snapshot must not unpause the topic")
+	assert.Equal(t, len(c.PausedTopics()), 1, "controller snapshot must be unaffected")
+}
+
+func TestConsumer_OnPartitionsRevoked_ClosesBeforeResuming(t *testing.T) {
+	stub := &stubFetchClient{}
+	cfg := newConfig([]string{"localhost:9092"}, "test-group")
+	WithShutdownTimeout(time.Second)(cfg)
+	c := newTestConsumerWithConfig(t, stub, cfg)
+
+	key := consumer.Key{Topic: "t", Partition: 0}
+	sub := consumer.Subscription{
+		Topic:         "t",
+		Handler:       func(context.Context, *kgo.Record) error { return nil },
+		BatchHandler:  nil,
+		FailurePolicy: consumer.FailurePolicy{MaxAttempts: 1, RetryBackoff: 0, DLQ: nil, OnExhausted: consumer.ExhaustedActionStop},
+		AckMode:       consumer.AckModeAtLeastOnce,
+	}
+	state, _, err := c.registry.GetOrCreate(context.Background(), key, sub, 10)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	require.True(t, state.Pressure().Accepting, "state should start accepting")
+
+	// Simulate the worker exiting once BeginClosing cancels the partition
+	// context so Finalize can drain without waiting for the shutdown timeout.
+	go func() {
+		<-state.Context().Done()
+		state.MarkStopped()
+	}()
+
+	sawNotAccepting := false
+	stub.onResume = func() {
+		sawNotAccepting = !state.Pressure().Accepting
+	}
+
+	c.onPartitionsRevoked(context.Background(), nil, map[string][]int32{"t": {0}})
+
+	assert.True(t, sawNotAccepting,
+		"BeginClosing must flip Accepting before ForgetPartitions resumes")
 }
