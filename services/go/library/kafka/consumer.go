@@ -244,9 +244,11 @@ func (c *Consumer) PausedTopics() map[string]PauseInfo {
 //
 // The seek is best-effort: if a partition is revoked or re-assigned
 // concurrently, kgo drops the seek and that partition restarts from its
-// committed offset (at or before the failed record). The seek also briefly
-// restarts kgo's consumer session, so avoid calling this on a hot path. If
-// another partition fails concurrently, the topic may be paused again
+// committed offset (at or before the failed record). The durable pause and its
+// dropped-offset floors survive a Run restart within the same Consumer, so a
+// resumed run still retries the record that caused the pause. The seek also
+// briefly restarts kgo's consumer session, so avoid calling this on a hot path.
+// If another partition fails concurrently, the topic may be paused again
 // immediately after a successful resume.
 func (c *Consumer) ResumeTopic(topic string) bool {
 	if !c.fetch.IsTopicPaused(topic) {

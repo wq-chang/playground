@@ -214,7 +214,8 @@ func (s *PartitionState) MarkUnresolved(record *kgo.Record) {
 // epoch; callers that do not know the next record's epoch should seek with
 // epoch -1. At-most-once returns false for handled records because they are
 // committed before processing and must never be replayed; records dropped
-// before their commit are still covered by the dispatcher's dropped floor.
+// before their commit are still covered by a dropped-offset floor
+// (dispatcher or worker).
 func (s *PartitionState) NextOffset() (kgo.EpochOffset, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

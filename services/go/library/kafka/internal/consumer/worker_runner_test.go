@@ -567,7 +567,7 @@ func TestWorkerRunner_BatchContextCancelDuringHandler_DoesNotFailRun(t *testing.
 }
 
 func TestWorkerRunner_BatchPause_CommitsResolvedPrefix(t *testing.T) {
-	run, runCtx, reg, fetch, _, client := startWorker(t)
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
 	defer stopWorker(run)
 
 	sub := consumer.Subscription{
@@ -608,6 +608,12 @@ func TestWorkerRunner_BatchPause_CommitsResolvedPrefix(t *testing.T) {
 	next, hasNext := ps.NextOffset()
 	require.True(t, hasNext, "failed batch record must be marked for resume")
 	assert.Equal(t, next.Offset, int64(1), "seek offset points at the failed batch record")
+
+	fetch.ForgetAllPartitions()
+	require.True(t, fetch.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "the failing batch offset must survive a Run-restart floor reset")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 1}}},
+		"seek to the failed batch record")
 }
 
 func TestWorkerRunner_BatchFatal_CommitsResolvedPrefix(t *testing.T) {
@@ -1255,27 +1261,104 @@ func TestWorkerRunner_PauseMarksUnresolvedOffset(t *testing.T) {
 	assert.Equal(t, next.Offset, int64(7), "seek offset points at the failed record")
 }
 
-func TestWorkerRunner_PausedAtEntryKeepsSeekTarget(t *testing.T) {
-	run, runCtx, reg, fetch, _, client := startWorker(t)
+func TestWorkerRunner_PausedAtEntryRecordsFloor(t *testing.T) {
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
 	defer stopWorker(run)
 
 	capacityCh := make(chan struct{}, 1)
 	wr := setupWorker(run, reg, fetch, client, capacityCh)
 	ps := getPS(t, reg, subAck(consumer.AckModeAtLeastOnce), runCtx)
-	ps.TryEnqueue([]*kgo.Record{
-		{Topic: "t", Partition: 0, Offset: 5, LeaderEpoch: 0},
-		{Topic: "t", Partition: 0, Offset: 6, LeaderEpoch: 0},
-	})
 	fetch.PauseTopic("t", errors.New("exhausted"))
+
+	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 5, LeaderEpoch: 0}})
 	wr.Start(ps)
 
 	select {
 	case <-capacityCh:
 	case <-time.After(time.Second):
-		t.Fatal("worker should dequeue the batch")
+		t.Fatal("worker should dequeue the first batch")
 	}
 
-	next, ok := ps.NextOffset()
-	require.True(t, ok, "skipped records must retain a seek target")
-	assert.Equal(t, next.Offset, int64(5), "seek target is the first enqueued record")
+	// The second dequeue proves the first batch has been fully skipped and the
+	// floor has been recorded.
+	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 6, LeaderEpoch: 0}})
+	select {
+	case <-capacityCh:
+	case <-time.After(time.Second):
+		t.Fatal("worker should dequeue the second batch")
+	}
+
+	require.True(t, fetch.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "the worker skip must record a resume floor")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 5}}},
+		"floor is the first skipped record")
+}
+
+func TestWorkerRunner_PauseRecordsFailingOffsetFloor(t *testing.T) {
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
+	defer stopWorker(run)
+
+	capacityCh := make(chan struct{}, 1)
+	wr := setupWorker(run, reg, fetch, client, capacityCh)
+	ps := getPS(t, reg, subFailsThenPause(), runCtx)
+	ps.TryEnqueue([]*kgo.Record{
+		{Topic: "t", Partition: 0, Offset: 7, LeaderEpoch: 0},
+		{Topic: "t", Partition: 0, Offset: 8, LeaderEpoch: 0},
+	})
+	wr.Start(ps)
+
+	select {
+	case <-capacityCh:
+	case <-time.After(time.Second):
+		t.Fatal("worker should dequeue the first batch")
+	}
+
+	// The second dequeue proves the failed record and its skipped tail have
+	// been processed, so the failing offset floor has been recorded.
+	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 9, LeaderEpoch: 0}})
+	select {
+	case <-capacityCh:
+	case <-time.After(time.Second):
+		t.Fatal("worker should dequeue the second batch")
+	}
+
+	fetch.ForgetAllPartitions()
+	require.True(t, fetch.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "the failing offset must survive a Run-restart floor reset")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}},
+		"seek to the failing record, not the first skipped record")
+}
+
+func TestWorkerRunner_BatchPausedAtEntryRecordsFloor(t *testing.T) {
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
+	defer stopWorker(run)
+
+	capacityCh := make(chan struct{}, 1)
+	wr := setupWorker(run, reg, fetch, client, capacityCh)
+	ps := getPS(t, reg, subBatch(), runCtx)
+	fetch.PauseTopic("t", errors.New("exhausted"))
+
+	ps.TryEnqueue([]*kgo.Record{
+		{Topic: "t", Partition: 0, Offset: 5, LeaderEpoch: 0},
+		{Topic: "t", Partition: 0, Offset: 6, LeaderEpoch: 0},
+	})
+	wr.Start(ps)
+
+	select {
+	case <-capacityCh:
+	case <-time.After(time.Second):
+		t.Fatal("worker should dequeue the first batch")
+	}
+
+	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 0, Offset: 7, LeaderEpoch: 0}})
+	select {
+	case <-capacityCh:
+	case <-time.After(time.Second):
+		t.Fatal("worker should dequeue the second batch")
+	}
+
+	require.True(t, fetch.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "the batch skip must record a resume floor")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 5}}},
+		"floor is the first skipped batch record")
 }

@@ -230,8 +230,9 @@ func (fc *FetchController) PausedTopics() map[string]PauseInfo {
 // ForgetAllPartitions clears every per-partition pause and resumes the
 // partitions in kgo. It is called when a run shuts down so that a reused
 // Consumer starts the next run with a clean kgo partition pause set. Durable
-// topic pauses are preserved (they are cleared through ResumeTopic, not by a
-// run restart).
+// topic pauses and their dropped-offset floors are preserved (they are cleared
+// through ResumeTopic, not by a run restart); floors for any other topic are
+// discarded as stale.
 func (fc *FetchController) ForgetAllPartitions() {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
