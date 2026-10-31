@@ -16,6 +16,15 @@ const (
 	partitionLifecycleStopped
 )
 
+// PartitionPressure is a consistent snapshot of the queue watermarks and
+// lifecycle state the FetchController needs to make a pause decision.
+type PartitionPressure struct {
+	Buffered  int
+	High      int
+	Low       int
+	Accepting bool
+}
+
 // PartitionState owns the per-partition runtime state: a buffered record queue,
 // backpressure flags, commit-progress tracking, and lifecycle management.
 type PartitionState struct {
@@ -171,6 +180,21 @@ func (s *PartitionState) Dequeue(ctx context.Context) ([]*kgo.Record, bool) {
 		}
 		s.mu.Unlock()
 		return records, true
+	}
+}
+
+// Pressure returns the partition's current buffering and lifecycle state.
+// High is the buffered-record count at which the partition should be paused;
+// Low is the count at which it should be resumed. High is clamped to at least
+// 1 so a queueCapacity of 1 can still pause and resume.
+func (s *PartitionState) Pressure() PartitionPressure {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return PartitionPressure{
+		Buffered:  s.bufferedRecords,
+		High:      max(1, s.maxBufferedRecords-1),
+		Low:       s.maxBufferedRecords / 2,
+		Accepting: s.accepting,
 	}
 }
 

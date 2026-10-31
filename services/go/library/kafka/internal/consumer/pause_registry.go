@@ -14,12 +14,6 @@ type topicPauser interface {
 	PauseFetchTopics(topics ...string) []string
 }
 
-// PauseInfo records why and when a topic was paused.
-type PauseInfo struct {
-	Cause    error
-	PausedAt time.Time
-}
-
 // PauseRegistry owns paused-topic state and provides immutable snapshots
 // for concurrent readers. Reads (IsPaused, Snapshot) are lock-free via
 // gsync.Value. When a topic is paused, PauseFetchTopics is called on
