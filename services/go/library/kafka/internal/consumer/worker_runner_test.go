@@ -1333,3 +1333,42 @@ func TestWorkerRunner_BatchPausedAtEntry_DoesNotProcessAndRecordsFloor(t *testin
 	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 5}}},
 		"floor is the first skipped batch record")
 }
+
+func TestWorkerRunner_BatchPauseAtFirstRecordRecordsFloor(t *testing.T) {
+	run, runCtx, reg, fetch, broker, client := startWorker(t)
+	defer stopWorker(run)
+
+	sub := consumer.Subscription{
+		Topic:   "t",
+		Handler: nil,
+		BatchHandler: func(_ context.Context, _ []*kgo.Record) consumer.BatchResult {
+			return consumer.BatchResult{Err: errors.New("batch boom"), FailedAt: 0}
+		},
+		FailurePolicy: consumer.FailurePolicy{
+			MaxAttempts:  1,
+			RetryBackoff: 0,
+			DLQ:          nil,
+			OnExhausted:  consumer.ExhaustedActionStop,
+		},
+		AckMode: consumer.AckModeAtLeastOnce,
+	}
+
+	ps, _, err := reg.GetOrCreate(runCtx, consumer.Key{Topic: "t", Partition: 0}, sub, 10)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	wr := setupWorker(run, reg, fetch, client, make(chan struct{}, 1))
+	wr.Start(ps)
+	ps.TryEnqueue([]*kgo.Record{
+		{Topic: "t", Partition: 0, Offset: 7, LeaderEpoch: 0},
+		{Topic: "t", Partition: 0, Offset: 8, LeaderEpoch: 0},
+	})
+
+	assertEventually(t, time.Second, "topic should pause after the batch failure", func() bool {
+		return fetch.IsTopicPaused("t")
+	})
+
+	fetch.ForgetAllPartitions()
+	require.True(t, fetch.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "the first failed batch record must be floored")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}},
+		"seek to the batch's first record")
+}

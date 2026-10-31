@@ -126,15 +126,14 @@ func (wr *WorkerRunner) processRecords(
 				"topic", record.Topic,
 				"err", result.Cause,
 			)
-			atLeastOnce := state.Subscription().AckMode == AckModeAtLeastOnce
-			wr.fetch.PauseTopic(record.Topic, result.Cause)
-			// The state's nextCommitOffset already marks the failed record for
-			// in-run resumes. Record it as a controller floor too: partition
-			// state is discarded on Run shutdown, so the floor is the only seek
-			// source for a reused Consumer. PauseTopic must run first because it
-			// clears stale floors for the topic.
-			if atLeastOnce {
-				wr.fetch.MarkDroppedIfPaused(state.Key(), record.Offset)
+			// PauseTopicAt sets the failing offset as a resume floor in the
+			// same critical section as the pause, so a concurrent ResumeTopic
+			// can never miss the record. At-most-once records were committed
+			// before handling and must not be replayed.
+			if state.Subscription().AckMode == AckModeAtLeastOnce {
+				wr.fetch.PauseTopicAt(record.Topic, result.Cause, state.Key(), record.Offset)
+			} else {
+				wr.fetch.PauseTopic(record.Topic, result.Cause)
 			}
 			continue
 		}
@@ -201,17 +200,15 @@ func (wr *WorkerRunner) processBatch(
 			"topic", records[0].Topic,
 			"err", cause,
 		)
-		atLeastOnce := state.Subscription().AckMode == AckModeAtLeastOnce
-		hasUnresolved := resolvedCount < len(records)
 		wr.commitResolvedPrefix(state, records, resolvedCount)
-		wr.fetch.PauseTopic(records[0].Topic, cause)
-		// The state's nextCommitOffset already marks the failed record for
-		// in-run resumes. Record it as a controller floor too: partition state
-		// is discarded on Run shutdown, so the floor is the only seek source for
-		// a reused Consumer. PauseTopic must run first because it clears stale
-		// floors for the topic.
-		if atLeastOnce && hasUnresolved {
-			wr.fetch.MarkDroppedIfPaused(state.Key(), records[resolvedCount].Offset)
+		// PauseTopicAt sets the failing batch offset as a resume floor in the
+		// same critical section as the pause, so a concurrent ResumeTopic can
+		// never miss the record. At-most-once records were committed before
+		// handling and must not be replayed.
+		if state.Subscription().AckMode == AckModeAtLeastOnce && resolvedCount < len(records) {
+			wr.fetch.PauseTopicAt(records[0].Topic, cause, state.Key(), records[resolvedCount].Offset)
+		} else {
+			wr.fetch.PauseTopic(records[0].Topic, cause)
 		}
 		return
 	}

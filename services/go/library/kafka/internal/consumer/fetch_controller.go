@@ -130,23 +130,45 @@ func (fc *FetchController) ForgetPartitions(partitions map[string][]int32) {
 // block fetching after the topic is resumed. Returns true when this call
 // applied the pause for the first time.
 func (fc *FetchController) PauseTopic(topic string, cause error) bool {
+	return fc.pauseTopic(topic, cause, nil, 0)
+}
+
+// PauseTopicAt durably pauses a topic and records the offset that caused the
+// pause as a resume floor, atomically under the controller lock. The floor is
+// recorded even when a sibling partition already paused the topic, and a
+// concurrent ResumeTopic can therefore never miss the failing record. It is
+// used for at-least-once workers; at-most-once workers use PauseTopic because
+// the failing record was committed before handling and must not be replayed.
+// Returns true when this call applied the pause for the first time.
+func (fc *FetchController) PauseTopicAt(topic string, cause error, key Key, offset int64) bool {
+	return fc.pauseTopic(topic, cause, &key, offset)
+}
+
+func (fc *FetchController) pauseTopic(topic string, cause error, floor *Key, offset int64) bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 
-	if _, ok := fc.topics[topic]; ok {
-		return false
+	first := false
+	if _, ok := fc.topics[topic]; !ok {
+		fc.topics[topic] = PauseInfo{Cause: cause, PausedAt: fc.now()}
+		fc.snapshot.Store(maps.Clone(fc.topics))
+		for key := range fc.dropped {
+			if key.Topic == topic {
+				delete(fc.dropped, key)
+			}
+		}
+		fc.resumeTopicPartitionsLocked(topic)
+		first = true
 	}
-
-	fc.topics[topic] = PauseInfo{Cause: cause, PausedAt: fc.now()}
-	fc.snapshot.Store(maps.Clone(fc.topics))
-	for key := range fc.dropped {
-		if key.Topic == topic {
-			delete(fc.dropped, key)
+	if floor != nil {
+		if cur, ok := fc.dropped[*floor]; !ok || offset < cur {
+			fc.dropped[*floor] = offset
 		}
 	}
-	fc.resumeTopicPartitionsLocked(topic)
-	fc.broker.PauseFetchTopics(topic)
-	return true
+	if first {
+		fc.broker.PauseFetchTopics(topic)
+	}
+	return first
 }
 
 // ResumeTopic clears a durable topic pause. Before resuming, it rewinds the
@@ -203,10 +225,6 @@ func (fc *FetchController) ResumeTopic(topic string, offsets map[string]map[int3
 // must then keep the record instead of dropping it. Taking the controller lock
 // makes the drop decision and the resume mutually exclusive: a record is either
 // recorded for the seek or delivered, never silently lost in between.
-//
-// Worker call sites also use it to pin the record that caused the pause; they
-// ignore the result because a concurrent in-run resume already sees the
-// state's nextCommitOffset as its seek source.
 func (fc *FetchController) MarkDroppedIfPaused(key Key, offset int64) bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()

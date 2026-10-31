@@ -616,6 +616,10 @@ func TestPartitionState_TryEnqueue_InitializesNextOffset(t *testing.T) {
 	assert.True(t, ok, "advanced offset is reported")
 	assert.Equal(t, next.Offset, int64(101), "advance moves the first unresolved offset")
 
+	off, dirtyAfter := ps.SnapshotDirtyOffset()
+	assert.True(t, dirtyAfter, "advance marks the state dirty")
+	assert.Equal(t, off.Offset, int64(101), "dirty offset tracks the advance")
+
 	ps.BeginClosing()
 	_, ok = ps.NextOffset()
 	assert.False(t, ok, "closing partition has no seek target")

@@ -387,7 +387,7 @@ func TestFetchController_PausedTopics(t *testing.T) {
 	assert.Equal(t, len(snap), 1, "old snapshot is immutable")
 }
 
-func TestFetchController_MarkDroppedIfPaused(t *testing.T) {
+func TestFetchController_DropIfPaused(t *testing.T) {
 	broker := newFetchBrokerStub()
 	fc := consumer.NewFetchController(time.Now, broker)
 	key := consumer.Key{Topic: "t", Partition: 0}
@@ -397,7 +397,7 @@ func TestFetchController_MarkDroppedIfPaused(t *testing.T) {
 	fc.PauseTopic("t", errors.New("exhausted"))
 	assert.True(t, fc.DropIfPaused(key, 9), "paused topic records the drop")
 	assert.True(t, fc.DropIfPaused(key, 7), "smaller offset is accepted")
-	assert.True(t, fc.DropIfPaused(key, 8), "larger offset is ignored")
+	assert.True(t, fc.DropIfPaused(key, 8), "returns true but does not lower the floor")
 
 	assert.True(t, fc.ResumeTopic("t", nil), "resume")
 	assert.Equal(t, broker.snapshotCalls(), []string{"pause-topic:t", "set-offsets", "resume-topic:t"},
@@ -453,4 +453,36 @@ func TestFetchController_ForgetAllPartitionsKeepsFloorsForPausedTopics(t *testin
 	require.Equal(t, len(broker.setOffsets), 1, "a still-paused topic must keep its dropped floor across run shutdown")
 	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}},
 		"seek to the kept floor")
+}
+
+func TestFetchController_PauseTopicAtRecordsFloorAtomically(t *testing.T) {
+	broker := newFetchBrokerStub()
+	fc := consumer.NewFetchController(time.Now, broker)
+	key0 := consumer.Key{Topic: "t", Partition: 0}
+	key1 := consumer.Key{Topic: "t", Partition: 1}
+
+	require.True(t, fc.PauseTopicAt("t", errors.New("exhausted"), key0, 7), "first pause applies")
+	require.False(t, fc.PauseTopicAt("t", errors.New("exhausted"), key1, 9), "sibling uses the existing pause")
+
+	require.True(t, fc.ResumeTopic("t", nil), "resume")
+	require.Equal(t, len(broker.setOffsets), 1, "one seek")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{
+		"t": {
+			0: {Epoch: -1, Offset: 7},
+			1: {Epoch: -1, Offset: 9},
+		},
+	}, "both failing offsets are floored atomically")
+}
+
+func TestFetchController_ResumeTopicPrefersEarlierFloor(t *testing.T) {
+	broker := newFetchBrokerStub()
+	fc := consumer.NewFetchController(time.Now, broker)
+	key := consumer.Key{Topic: "t", Partition: 0}
+	fc.PauseTopic("t", errors.New("exhausted"))
+	fc.MarkDroppedIfPaused(key, 3)
+
+	offsets := map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 9}}}
+	require.True(t, fc.ResumeTopic("t", offsets), "resume")
+	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 3}}},
+		"a floor earlier than the state offset must win")
 }
