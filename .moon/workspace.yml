@@ -17,7 +17,7 @@ pipeline:
   syncWorkspace: false
 
 telemetry: false
-versionConstraint: '2.5.3'
+versionConstraint: '>=2.6.5'
 
 vcs:
   client: 'git'
