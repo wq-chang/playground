@@ -21,7 +21,7 @@ The user-facing single-page application built with React and TypeScript. Provide
 - TypeScript for type safety
 - Mantine UI for styling
 - Vite for fast development and builds
-- ESLint + Prettier for code quality
+- Oxlint + Oxfmt for code quality
 
 **How to Run**:
 

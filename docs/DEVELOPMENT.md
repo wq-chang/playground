@@ -12,6 +12,7 @@ Ensure you have the following installed before starting:
   - **Docker** and **Docker Compose**
   - **Git**
   - **Direnv** (for environment variable management)
+  - On **NixOS**, enable `programs.nix-ld.enable = true` (required by oxlint's type-aware backend, `tsrs`)
 - **Go Tooling**
   - **Golangci-lint**
   - **Gotestsum**

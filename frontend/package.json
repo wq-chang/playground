@@ -1,13 +1,13 @@
 {
   "name": "fe",
-  "private": true,
   "version": "0.0.0",
+  "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --mode development",
     "build": "tsc -b && vite build",
-    "format": "prettier --write .",
-    "lint": "eslint .",
+    "format": "oxfmt --write .",
+    "lint": "oxlint .",
     "preview": "vite preview",
     "test": "vitest"
   },
@@ -22,33 +22,21 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "@ianvs/prettier-plugin-sort-imports": "^4.7.1",
     "@tanstack/router-devtools": "^1.167.5",
     "@tanstack/router-plugin": "^1.170.1",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@typescript/native": "npm:typescript@^7.1.2",
     "@vitejs/plugin-react": "^6.3.1",
-    "eslint": "^10.17.0",
-    "eslint-plugin-react": "^7.37.5",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "eslint-plugin-react-refresh": "^0.5.8",
-    "globals": "^17.15.0",
     "jsdom": "^31.3.0",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
     "postcss": "^8.5.35",
     "postcss-preset-mantine": "^1.18.0",
     "postcss-simple-vars": "^7.0.1",
-    "prettier": "^3.10.3",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-eslint": "^8.76.0",
+    "tsrs": "^7.1.0",
+    "typescript": "^7.1.2",
     "vite": "^8.4.4",
     "vitest": "^5.1.2"
-  },
-  "overrides": {
-    "eslint-plugin-react": {
-      "eslint": "$eslint"
-    }
   }
 }

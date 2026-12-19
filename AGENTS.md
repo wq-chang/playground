@@ -82,7 +82,7 @@ moon run :local-up
 
 ### **React Component Organization**
 
-Route files export only the Route definition; components live in separate files. This satisfies ESLint fast-refresh rules.
+Route files export only the Route definition; components live in separate files. This satisfies oxlint's fast-refresh rule (`react/only-export-components`).
 
 ✅ **Correct:**
 
@@ -165,7 +165,8 @@ Quick reference:
 | ----------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | **Java version conflict**     | Keycloak requires Java 21; future services may need Java 25+          | Maven multi-module allows per-module overrides; `keycloak-custom/pom.xml` overrides `<source>21</source>` |
 | **direnv not loaded**         | Local environment commands need secrets from `localmock/.envrc`       | Use the `:local-*` Moon tasks or wrap commands with `direnv exec localmock`                               |
-| **ESLint fast-refresh fails** | Route files exporting both Route config and components                | Separate components to `frontend/src/pages/`; route files only export Route                               |
+| **Oxlint fast-refresh fails** | Route files exporting both Route config and components                | Separate components to `frontend/src/pages/`; route files only export Route                               |
+| **Oxlint type-aware lint fails on NixOS** | `tsrs` is a dynamically linked FHS binary                  | Enable `programs.nix-ld.enable = true` in NixOS config                                                    |
 | **Docker build fails**        | Maven can't find parent POM if build context is at child module level | Build context must be at parent directory (`../services/java/`)                                           |
 
 **Troubleshooting common issues:**
