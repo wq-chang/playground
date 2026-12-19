@@ -1,5 +1,5 @@
-ARG KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:26.6.1
-ARG MAVEN_IMAGE=maven:3.9.15-eclipse-temurin-21-alpine
+ARG KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:26.8.3
+ARG MAVEN_IMAGE=maven:3.10.3-eclipse-temurin-21-alpine
 
 FROM ${MAVEN_IMAGE} AS jar-builder
 

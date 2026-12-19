@@ -4,11 +4,9 @@ import { forwardRef } from 'react';
 
 type MantineAnchorProps = {} & Omit<AnchorProps, 'href'>;
 
-const MantineLinkComponent = forwardRef<HTMLAnchorElement, MantineAnchorProps>(
-  (props, ref) => {
-    return <Anchor ref={ref} {...props} />;
-  },
-);
+const MantineLinkComponent = forwardRef<HTMLAnchorElement, MantineAnchorProps>((props, ref) => {
+  return <Anchor ref={ref} {...props} />;
+});
 MantineLinkComponent.displayName = 'AnchorLink';
 
 const CreatedLinkComponent = createLink(MantineLinkComponent);
