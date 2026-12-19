@@ -156,7 +156,7 @@ go run ./backend/cmd  # Run Backend server
 
 ## Keycloak (Authentication Provider)
 
-**Technology**: Keycloak 26.6.1 (Java 21)
+**Technology**: Keycloak 26.8.3 (Java 21)
 
 **Description**:
 The centralized authentication and authorization service using the OpenID Connect/OAuth2 protocols. Provides user management, single sign-on, and custom event listeners via SPIs.

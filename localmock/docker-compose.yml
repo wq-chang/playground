@@ -16,7 +16,7 @@ services:
 
   postgres-backend:
     container_name: "postgres-backend"
-    image: postgres:18.3-trixie
+    image: postgres:19.0-trixie
     ports:
       - "5432:5432"
     environment:
@@ -32,7 +32,7 @@ services:
 
   postgres-keycloak:
     container_name: "postgres-keycloak"
-    image: postgres:18.3-trixie
+    image: postgres:19.0-trixie
     ports:
       - "5433:5432"
     environment:
@@ -86,7 +86,7 @@ services:
 
   pgadmin:
     container_name: pgadmin
-    image: dpage/pgadmin4:9.14
+    image: dpage/pgadmin4:9.20
     user: root
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@admin.com
@@ -101,7 +101,7 @@ services:
       - pgadmin_admin_secret
 
   kafka:
-    image: apache/kafka:4.1.2
+    image: apache/kafka:4.4.0
     container_name: kafka
     ports:
       - "9092:9092"
