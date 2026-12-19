@@ -202,7 +202,7 @@ See `docs/CI.md` for detailed architecture.
 ## Maintenance
 
 - **Last verified:** 2026-04-23
-- **Version compatibility:** Go 1.27, Java 21/25, Node v24, PostgreSQL, Kafka, Python 3.12
+- **Version compatibility:** Go 1.27, Java 21/25, Node v26, PostgreSQL, Kafka, Python 3.12
 - **Discipline:** Code changes must update docs in same commit to prevent drift
 
 **Verify against codebase:** Run `moon run :build`, `moon run :test`, and `moon run :lint` to catch issues; check `docs/SERVICES.md` ports against `docker-compose.yml`; verify Java versions in POMs match constraints; verify CI affected detection locally with `MOON_BASE=main MOON_HEAD=HEAD moon query projects --affected --downstream deep`.

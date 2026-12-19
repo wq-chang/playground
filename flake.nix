@@ -41,7 +41,7 @@
             maven
 
             # fe
-            nodejs_24
+            nodejs_26
 
             # sql
             sqlfluff

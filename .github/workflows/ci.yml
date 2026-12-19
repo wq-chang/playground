@@ -13,7 +13,7 @@ env:
   ENABLE_REGISTRY_DOCKER_CACHE: ${{ github.ref == 'refs/heads/main' }}
   IMAGE_REGISTRY: ghcr.io/${{ github.repository_owner }}
   JAVA_VERSION: "25"
-  NODE_VERSION: "24"
+  NODE_VERSION: "26"
   GOLANGCI_LINT_VERSION: "v2.16.0"
   GOLANGCI_LINT_SHA256: "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758"
   GOTESTSUM_VERSION: "1.13.0"

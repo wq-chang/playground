@@ -7,7 +7,7 @@ Ensure you have the following installed before starting:
 - **Runtimes**
   - **Go** 1.27 or higher
   - **Java** 21 or higher (for services in `services/java`)
-  - **Node.js** (v24+) and npm
+  - **Node.js** (v26+) and npm
 - **Infrastructure & DevOps**
   - **Docker** and **Docker Compose**
   - **Git**

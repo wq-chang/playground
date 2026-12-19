@@ -12,7 +12,7 @@ Before you begin, ensure you have the following installed:
 
 - **Go** (1.26+) - For backend services
 - **Java** (21+) - For Java services
-- **Node.js** (v24+) - For BFF and frontend
+- **Node.js** (v26+) - For BFF and frontend
 - **Docker** & **Docker Compose** - For services (Postgres, Keycloak, etc.)
 
 ### Clone and Setup
