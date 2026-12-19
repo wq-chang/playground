@@ -9,7 +9,7 @@ on:
       - main
 
 env:
-  MOON_VERSION: "2.2.3"
+  MOON_VERSION: "2.6.5"
 
 jobs:
   deploy:

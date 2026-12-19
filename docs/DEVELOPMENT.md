@@ -5,13 +5,14 @@
 Ensure you have the following installed before starting:
 
 - **Runtimes**
-  - **Go** 1.26 or higher
+  - **Go** 1.27 or higher
   - **Java** 21 or higher (for services in `services/java`)
   - **Node.js** (v24+) and npm
 - **Infrastructure & DevOps**
   - **Docker** and **Docker Compose**
   - **Git**
   - **Direnv** (for environment variable management)
+  - On **NixOS**, enable `programs.nix-ld.enable = true` (required by oxlint's type-aware backend, `tsrs`)
 - **Go Tooling**
   - **Golangci-lint**
   - **Gotestsum**
