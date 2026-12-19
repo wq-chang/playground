@@ -52,18 +52,18 @@ class UserEventListenerFactoryTest {
   @Test
   void init_whenKafkaBrokersMissing_shouldThrowException() {
     // Arrange
-    when(config.get("kafka_brokers")).thenReturn(null);
+    when(config.get("kafka-brokers")).thenReturn(null);
 
     // Act & Assert
     RuntimeException exception = assertThrows(RuntimeException.class, () -> factory.init(config));
-    assertEquals("kafka_brokers not configured for SPI", exception.getMessage());
+    assertEquals("kafka-brokers not configured for SPI", exception.getMessage());
   }
 
   @Test
   void init_whenTopicMissing_shouldThrowException() {
     // Arrange
-    when(config.get("kafka_brokers")).thenReturn("localhost:9092");
-    when(config.get("kafka_security_providers_config")).thenReturn("");
+    when(config.get("kafka-brokers")).thenReturn("localhost:9092");
+    when(config.get("kafka-security-providers-config")).thenReturn("");
     when(config.get("topic")).thenReturn(null);
 
     // Act & Assert
@@ -108,17 +108,17 @@ class UserEventListenerFactoryTest {
   }
 
   private void setupValidConfig() {
-    when(config.get("kafka_brokers")).thenReturn("localhost:9092");
-    when(config.get("kafka_security_providers_config")).thenReturn("");
+    when(config.get("kafka-brokers")).thenReturn("localhost:9092");
+    when(config.get("kafka-security-providers-config")).thenReturn("");
     when(config.get("topic")).thenReturn("user-events");
-    when(config.getLong("close_timeout")).thenReturn(1000L);
-    when(config.getInt("max_retries")).thenReturn(3);
-    when(config.getLong("initial_backoff_millis")).thenReturn(100L);
-    when(config.getInt("kafka_delivery_timeout_ms_config")).thenReturn(3000);
-    when(config.getInt("kafka_request_timeout_ms_config")).thenReturn(3000);
-    when(config.getLong("kafka_linger_ms")).thenReturn(0L);
-    when(config.get("kafka_sasl_mechanism")).thenReturn("SCRAM-SHA-256");
-    when(config.get("kafka_user")).thenReturn("user");
-    when(config.get("kafka_password")).thenReturn("password");
+    when(config.getLong("close-timeout")).thenReturn(1000L);
+    when(config.getInt("max-retries")).thenReturn(3);
+    when(config.getLong("initial-backoff-millis")).thenReturn(100L);
+    when(config.getInt("kafka-delivery-timeout-ms-config")).thenReturn(3000);
+    when(config.getInt("kafka-request-timeout-ms-config")).thenReturn(3000);
+    when(config.getLong("kafka-linger-ms")).thenReturn(0L);
+    when(config.get("kafka-sasl-mechanism")).thenReturn("SCRAM-SHA-256");
+    when(config.get("kafka-user")).thenReturn("user");
+    when(config.get("kafka-password")).thenReturn("password");
   }
 }

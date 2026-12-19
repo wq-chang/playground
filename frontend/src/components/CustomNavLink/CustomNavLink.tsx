@@ -4,19 +4,14 @@ import { forwardRef } from 'react';
 
 type MantineNavLinkProps = {} & Omit<NavLinkProps, 'href'>;
 
-const MantineNavLinkComponent = forwardRef<
-  HTMLAnchorElement,
-  MantineNavLinkProps
->((props, ref) => {
+const MantineNavLinkComponent = forwardRef<HTMLAnchorElement, MantineNavLinkProps>((props, ref) => {
   return <NavLink ref={ref} {...props} />;
 });
 MantineNavLinkComponent.displayName = 'CustomNavLink';
 
 const CreatedLinkComponent = createLink(MantineNavLinkComponent);
 
-const CustomNavLink: LinkComponent<typeof MantineNavLinkComponent> = (
-  props,
-) => {
+const CustomNavLink: LinkComponent<typeof MantineNavLinkComponent> = (props) => {
   return <CreatedLinkComponent preload="intent" {...props} />;
 };
 
