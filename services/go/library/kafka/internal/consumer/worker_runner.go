@@ -120,10 +120,15 @@ func (wr *WorkerRunner) processRecords(
 		wr.releaseProcessSlot()
 
 		if result.PauseTopic {
-			wr.logger.WarnContext(
+			// Error level on purpose: a durably paused topic stops consuming
+			// until ResumeTopic or a restart, so it must be impossible to miss
+			// in an operator's log stream.
+			wr.logger.ErrorContext(
 				ctx,
-				"Kafka topic paused after retry exhaustion",
+				"kafka topic paused after retry exhaustion; topic stays paused until ResumeTopic or restart",
 				"topic", record.Topic,
+				"partition", record.Partition,
+				"offset", record.Offset,
 				"err", result.Cause,
 			)
 			// PauseTopicAt sets the failing offset as a resume floor in the
@@ -194,10 +199,18 @@ func (wr *WorkerRunner) processBatch(
 	wr.releaseProcessSlot()
 
 	if pauseTopic {
-		wr.logger.WarnContext(
+		// resolvedCount points at the failed record whenever a pause is
+		// requested; clamp defensively so the log never reports offset -1.
+		failedOffset := records[min(resolvedCount, len(records)-1)].Offset
+		// Error level on purpose: a durably paused topic stops consuming
+		// until ResumeTopic or a restart, so it must be impossible to miss
+		// in an operator's log stream.
+		wr.logger.ErrorContext(
 			ctx,
-			"Kafka topic paused after retry exhaustion",
+			"kafka topic paused after retry exhaustion; topic stays paused until ResumeTopic or restart",
 			"topic", records[0].Topic,
+			"partition", records[0].Partition,
+			"offset", failedOffset,
 			"err", cause,
 		)
 		wr.commitResolvedPrefix(state, records, resolvedCount)

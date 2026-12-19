@@ -42,6 +42,29 @@ func (s *stubOffsetClient) CommitOffsetsSync(
 	return nil
 }
 
+// blockingOffsetClient blocks CommitOffsetsSync until released or its context
+// ends, signaling entered once the call has started.
+type blockingOffsetClient struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingOffsetClient) CommitOffsetsSync(
+	ctx context.Context,
+	_ map[string]map[int32]kgo.EpochOffset,
+) error {
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-c.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func newTestCommitter(
 	t *testing.T,
 	reg *consumer.PartitionRegistry,
@@ -296,7 +319,8 @@ func TestCommitter_Finalize_DrainContextTimeout(t *testing.T) {
 	client := &stubOffsetClient{}
 	cm := newTestCommitter(t, reg, client)
 
-	ps, _, errGC := reg.GetOrCreate(context.Background(), consumer.Key{Topic: "t", Partition: 0}, testSub("t"), 10)
+	key := consumer.Key{Topic: "t", Partition: 0}
+	ps, _, errGC := reg.GetOrCreate(context.Background(), key, testSub("t"), 10)
 	require.NoError(t, errGC, "GetOrCreate should succeed")
 	ps.BeginClosing()
 	// NOT calling MarkStopped — Done() channel stays open, drain will block forever.
@@ -306,6 +330,49 @@ func TestCommitter_Finalize_DrainContextTimeout(t *testing.T) {
 
 	err := cm.Finalize(drainCtx, []*consumer.PartitionState{ps}, "drain failed")
 	assert.ErrorContains(t, err, "failed waiting for topic", "Finalize should propagate drain error")
+
+	_, ok := reg.Get(key)
+	assert.False(t, ok, "state should be cleaned up when drain fails")
+}
+
+func TestCommitter_Finalize_CommitLockTimeoutCleansUp(t *testing.T) {
+	reg := consumer.NewPartitionRegistry(testlogger.NewLogger())
+	key := consumer.Key{Topic: "t", Partition: 0}
+	ps, _, errGC := reg.GetOrCreate(context.Background(), key, testSub("t"), 10)
+	require.NoError(t, errGC, "GetOrCreate should succeed")
+	ps.BeginClosing()
+	ps.MarkStopped()
+
+	client := &blockingOffsetClient{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	cm := newTestCommitter(t, reg, client)
+
+	// Hold the committer's commit lock with an in-flight CommitRecords call.
+	commitDone := make(chan error, 1)
+	go func() {
+		commitDone <- cm.CommitRecords(context.Background(), &kgo.Record{Topic: "t", Partition: 0, Offset: 5})
+	}()
+	select {
+	case <-client.entered:
+	case <-time.After(time.Second):
+		t.Fatal("commit did not reach the client")
+	}
+
+	finalizeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := cm.Finalize(finalizeCtx, []*consumer.PartitionState{ps}, "final commit error")
+	assert.ErrorContains(t, err, "final commit error", "Finalize should wrap lock-acquisition error")
+	assert.ErrorContains(t, err, "deadline exceeded", "Finalize should surface the lock timeout")
+
+	_, ok := reg.Get(key)
+	assert.False(t, ok, "state should be cleaned up when acquiring the commit lock fails")
+
+	close(client.release)
+	select {
+	case err := <-commitDone:
+		require.NoError(t, err, "blocked commit should finish once released")
+	case <-time.After(time.Second):
+		t.Fatal("blocked commit did not finish")
+	}
 }
 
 func TestCommitter_Finalize_NoDirtyOffsets(t *testing.T) {

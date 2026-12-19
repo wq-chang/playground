@@ -684,3 +684,77 @@ func TestRecordExecutor_ExecuteBatch_RetryFailedAtIsRelativeToPassedSlice(t *tes
 	assert.NotNil(t, cause, "exhaustion on the retry should surface an error")
 	assert.True(t, pauseTopic, "stop exhaustion should pause the topic")
 }
+
+// countHeader returns how many headers use the given key.
+func countHeader(headers []kgo.RecordHeader, key string) int {
+	count := 0
+	for _, h := range headers {
+		if h.Key == key {
+			count++
+		}
+	}
+	return count
+}
+
+// firstHeaderValue returns the value of the first header with the given key.
+func firstHeaderValue(headers []kgo.RecordHeader, key string) (string, bool) {
+	for _, h := range headers {
+		if h.Key == key {
+			return string(h.Value), true
+		}
+	}
+	return "", false
+}
+
+func TestRecordExecutor_ExecuteRecord_DLQPreservesTimestampAndMetadata(t *testing.T) {
+	exec := consumer.NewRecordExecutor(testlogger.NewLogger())
+
+	var captured *kgo.Record
+	dlqWriter := func(ctx context.Context, enriched *kgo.Record) error {
+		captured = enriched
+		return nil
+	}
+
+	sub := testSubRecord(
+		func(ctx context.Context, record *kgo.Record) error { return errors.New("boom") },
+		consumer.AckModeAtLeastOnce,
+		fpDLQ("dlq"),
+	)
+
+	ts := time.Date(2025, 5, 1, 12, 0, 30, 300, time.UTC)
+	record := &kgo.Record{
+		Topic:     "t",
+		Partition: 2,
+		Offset:    42,
+		Key:       []byte("k"),
+		Value:     []byte("v"),
+		Timestamp: ts,
+		Headers: []kgo.RecordHeader{
+			{Key: "x-trace-id", Value: []byte("trace-abc")},
+			{Key: "dlq-original-topic", Value: []byte("previous-hop")},
+			{Key: "dlq-attempts", Value: []byte("9")},
+			// A user header that merely shares the prefix must survive.
+			{Key: "dlq-custom", Value: []byte("keep-me")},
+		},
+	}
+
+	result := exec.ExecuteRecord(context.Background(), sub, record, dlqWriter)
+	assert.True(t, result.Resolved, "DLQ publish should resolve the record")
+	require.NotNil(t, captured, "dlq writer should receive a record")
+
+	assert.True(t, captured.Timestamp.Equal(ts), "the dead letter record keeps the original event time")
+	assert.Equal(t, countHeader(captured.Headers, "dlq-original-topic"), 1, "metadata must not stack")
+	assert.Equal(t, countHeader(captured.Headers, "dlq-attempts"), 1, "metadata must not stack")
+
+	originalTopic, ok := firstHeaderValue(captured.Headers, "dlq-original-topic")
+	assert.True(t, ok, "dlq-original-topic should exist")
+	assert.Equal(t, originalTopic, "t", "metadata describes the immediate original, not the previous hop")
+
+	traceID, ok := firstHeaderValue(captured.Headers, "x-trace-id")
+	assert.True(t, ok, "user headers are preserved")
+	assert.Equal(t, traceID, "trace-abc", "user header value is preserved")
+
+	custom, ok := firstHeaderValue(captured.Headers, "dlq-custom")
+	assert.True(t, ok, "a user header with the dlq- prefix is not package metadata")
+	assert.Equal(t, custom, "keep-me", "user dlq- prefixed header value is preserved")
+}

@@ -224,7 +224,9 @@ func recordsToOffsets(records []*kgo.Record) map[string]map[int32]kgo.EpochOffse
 
 // Finalize waits for the selected states to drain, then commits the final
 // offsets and cleans up the states from the registry. The context governs
-// both the drain wait and the commit call.
+// both the drain wait and the commit call. States are always cleaned up for a
+// non-empty call, even when draining or acquiring the commit lock fails, so a
+// timed-out Finalize cannot leave stale states behind for a later run.
 func (cm *Committer) Finalize(
 	ctx context.Context,
 	states []*PartitionState,
@@ -233,6 +235,7 @@ func (cm *Committer) Finalize(
 	if len(states) == 0 {
 		return nil
 	}
+	defer cm.registry.Cleanup(states)
 
 	if err := cm.waitForPartitions(ctx, states); err != nil {
 		return err
@@ -245,13 +248,10 @@ func (cm *Committer) Finalize(
 
 	offsets := cm.registry.SnapshotOffsets(states)
 	if len(offsets) == 0 {
-		cm.registry.Cleanup(states)
 		return nil
 	}
 
-	err := cm.client.CommitOffsetsSync(ctx, offsets)
-	cm.registry.Cleanup(states)
-	if err != nil {
+	if err := cm.client.CommitOffsetsSync(ctx, offsets); err != nil {
 		return fmt.Errorf("%s: %w", errMessage, err)
 	}
 	return nil

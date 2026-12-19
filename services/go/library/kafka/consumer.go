@@ -37,15 +37,18 @@ type PauseInfo = consumer.PauseInfo
 
 // Consumer is the topic subscription and consumption API.
 type Consumer struct {
-	cfg        *config
-	kgoClient  *kgo.Client
-	log        *slog.Logger
-	router     *consumer.Router
-	fetch      *consumer.FetchController
-	runState   *consumer.RunState
-	registry   *consumer.PartitionRegistry
-	committer  *consumer.Committer
-	dispatcher *consumer.Dispatcher
+	cfg          *config
+	authErr      *authFailure
+	kgoClient    *kgo.Client
+	log          *slog.Logger
+	router       *consumer.Router
+	fetch        *consumer.FetchController
+	runState     *consumer.RunState
+	registry     *consumer.PartitionRegistry
+	committer    *consumer.Committer
+	dispatcher   *consumer.Dispatcher
+	pollErr      *consumer.PollErrorPolicy
+	seenPollErrs map[string]struct{}
 }
 
 // commitOffsetsSync wraps kgo.Client.CommitOffsetsSync's callback-based API
@@ -95,8 +98,14 @@ func commitResponseError(resp *kmsg.OffsetCommitResponse) error {
 }
 
 // newConsumer creates a Consumer from the shared config, kgo client, and
-// optional DLQ producer.
-func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*Consumer, error) {
+// optional DLQ producer. authErr carries broker authentication failures
+// observed by the client's connect hook into the run lifecycle.
+func newConsumer(
+	cfg *config,
+	kgoClient *kgo.Client,
+	dlqProducer DLQProducer,
+	authErr *authFailure,
+) (*Consumer, error) {
 	logger := cfg.logger
 
 	router := consumer.NewRouter(kgoClient.AddConsumeTopics)
@@ -112,6 +121,8 @@ func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*
 			DebounceInterval: cfg.debounceInterval,
 		},
 	)
+
+	pollErr := consumer.NewPollErrorPolicy(time.Now, cfg.unknownTopicGrace)
 
 	executor := consumer.NewRecordExecutor(logger)
 
@@ -144,6 +155,7 @@ func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*
 		cfg.queueCapacity,
 		capacityCh,
 	)
+	dispatcher.SetCapacityTimeout(cfg.dispatchTimeout)
 
 	subs := make([]Subscription, 0, len(cfg.subscriptions))
 	for _, sub := range cfg.subscriptions {
@@ -156,15 +168,18 @@ func newConsumer(cfg *config, kgoClient *kgo.Client, dlqProducer DLQProducer) (*
 	}
 
 	return &Consumer{
-		cfg:        cfg,
-		kgoClient:  kgoClient,
-		log:        logger,
-		router:     router,
-		fetch:      fetch,
-		runState:   runState,
-		registry:   registry,
-		committer:  committer,
-		dispatcher: dispatcher,
+		cfg:          cfg,
+		authErr:      authErr,
+		kgoClient:    kgoClient,
+		log:          logger,
+		router:       router,
+		fetch:        fetch,
+		runState:     runState,
+		registry:     registry,
+		committer:    committer,
+		dispatcher:   dispatcher,
+		pollErr:      pollErr,
+		seenPollErrs: nil,
 	}, nil
 }
 
@@ -297,6 +312,20 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 	})
 
+	// Escalate non-retriable broker authentication failures. They surface on
+	// the connection path (bad credentials, unsupported mechanism), never as a
+	// fetch error, and kgo would otherwise retry the connection forever. Failing
+	// the run cancels pollCtx so the poll loop wakes up and returns the cause.
+	if c.authErr != nil && c.cfg.auth != nil {
+		c.runState.Go(func() {
+			select {
+			case <-c.authErr.Done():
+				c.runState.Fail(c.authErr.Err())
+			case <-runCtx.Done():
+			}
+		})
+	}
+
 	// Dispatch loop.
 	err = c.runDispatch(pollCtx)
 	clientClosed := errors.Is(err, errClientClosed)
@@ -304,6 +333,9 @@ func (c *Consumer) Run(ctx context.Context) error {
 	// Shut down all partition workers unconditionally so that Wait() can
 	// complete even when a fatal error has been recorded.
 	states := c.registry.BeginClosingAll()
+	// Drop any records buffered in the dispatcher: the consumers of those
+	// partitions are closing and the records stay uncommitted for replay.
+	c.dispatcher.Clear()
 	if !clientClosed {
 		// Resume every backpressure-paused partition so a Consumer that is
 		// restarted via Run does not inherit a sticky kgo partition pause.
@@ -377,30 +409,120 @@ func (c *Consumer) waitForWorkersToStop(ctx context.Context) bool {
 	}
 }
 
+// carryPollInterval bounds how long the poll loop blocks while the dispatcher
+// still holds records that did not fit into partition queues. Polling with this
+// deadline keeps the carried records moving and, more importantly, returns
+// control to AllowRebalance long before the consumer group's rebalance timeout.
+const carryPollInterval = 100 * time.Millisecond
+
 func (c *Consumer) runDispatch(ctx context.Context) error {
 	cl := c.kgoClient
 	maxRecords := c.cfg.fetchMaxRecords
 	for {
-		fetches := cl.PollRecords(ctx, maxRecords)
+		fetchCtx, cancelFetch := c.pollContext(ctx)
+		fetches := cl.PollRecords(fetchCtx, maxRecords)
+		carryWindowElapsed := errors.Is(fetchCtx.Err(), context.DeadlineExceeded)
+		cancelFetch()
+
 		if fetches.IsClientClosed() {
 			return errClientClosed
 		}
-		if err := fetches.Err(); err != nil {
-			cl.AllowRebalance()
-			if ctx.Err() != nil {
-				return nil
-			}
-			c.log.WarnContext(ctx, "kafka poll error", "err", err)
-			continue
-		}
+
+		// Dispatch before inspecting the error: a poll can return buffered
+		// records together with a deadline error, and those records must not
+		// be dropped on the floor. Dispatch also has to run when the poll
+		// returned nothing but records are still carried from an earlier pass
+		// — otherwise a saturated partition followed by a quiet topic would
+		// strand those records until shutdown.
 		records := fetches.Records()
-		if len(records) > 0 {
+		if len(records) > 0 || c.dispatcher.HasPending() {
 			if err := c.dispatcher.Dispatch(ctx, c.runState.Context(), records); err != nil {
 				return err
 			}
 		}
 		cl.AllowRebalance()
+
+		pollErr := fetches.Err()
+		if pollErr == nil {
+			// A clean poll means any pending unknown-topic window is over.
+			c.pollErr.Reset()
+			c.seenPollErrs = nil
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		// A fatal error recorded elsewhere (for example a broker
+		// authentication failure) cancelled the run; let Run report it.
+		if c.runState.Err() != nil {
+			return nil
+		}
+
+		// Classify before the carry-window shortcut: a fatal error must not
+		// hide behind our own 100ms poll deadline.
+		if fatal := c.fatalPollError(fetches.Errors()); fatal != nil {
+			return fmt.Errorf("fatal kafka poll error: %w", fatal)
+		}
+		if carryWindowElapsed {
+			// Our own short poll window expired while buffered records are
+			// still waiting for capacity. It carries no information about
+			// broker state, so it must not reset the unknown-topic window.
+			continue
+		}
+		c.notePollErrors(fetches.Errors())
+		c.logPollError(ctx, pollErr)
 	}
+}
+
+// pollContext returns the context for the next poll. While the dispatcher holds
+// records that could not be enqueued yet, it uses a short deadline so those
+// records are retried promptly instead of waiting for the next broker fetch.
+func (c *Consumer) pollContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !c.dispatcher.HasPending() {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, carryPollInterval)
+}
+
+// fatalPollError classifies a poll's errors and returns the first one whose
+// verdict is fatal. Every error in the set is classified (advancing the
+// unknown-topic window) so a fatal code cannot hide behind a retriable one.
+func (c *Consumer) fatalPollError(fetchErrors []kgo.FetchError) error {
+	var fatal error
+	for _, fetchErr := range fetchErrors {
+		if c.pollErr.Classify(fetchErr.Err) == consumer.PollErrorFatal && fatal == nil {
+			fatal = fetchErr.Err
+		}
+	}
+	return fatal
+}
+
+// notePollErrors clears the unknown-topic grace window unless this poll still
+// reports an unknown-topic error: an unrelated persistent error must not keep
+// an old window alive, and a topic that reappears starts a fresh one.
+func (c *Consumer) notePollErrors(fetchErrors []kgo.FetchError) {
+	for _, fetchErr := range fetchErrors {
+		if consumer.IsUnknownTopicError(fetchErr.Err) {
+			return
+		}
+	}
+	c.pollErr.Reset()
+}
+
+// logPollError logs each distinct retriable poll error once. kgo reports
+// retriable errors on every poll (leader elections, unavailable topics), so
+// repeating the same message would flood the log without adding information.
+// Alternating errors are also deduplicated; the set resets on a clean poll.
+func (c *Consumer) logPollError(ctx context.Context, err error) {
+	message := err.Error()
+	if c.seenPollErrs == nil {
+		c.seenPollErrs = make(map[string]struct{}, 4)
+	}
+	if _, seen := c.seenPollErrs[message]; seen {
+		return
+	}
+	c.seenPollErrs[message] = struct{}{}
+	c.log.WarnContext(ctx, "kafka poll error", "err", err)
 }
 
 // onPartitionsRevoked handles partition revocation.
@@ -422,6 +544,10 @@ func (c *Consumer) onPartitionsRevoked(
 	// re-assigned partition.
 	states := c.registry.BeginClosing(partitions)
 	c.fetch.ForgetPartitions(partitions)
+	// Buffered records for revoked partitions must never be enqueued: the
+	// consumer no longer owns them and a late commit would be rejected (or
+	// worse, rewind another member's progress).
+	c.dispatcher.Forget(partitions)
 
 	// The rebalance hook's context is the client's context with no deadline,
 	// so bound the drain + final commit ourselves: draining past the group's
@@ -446,6 +572,7 @@ func (c *Consumer) onPartitionsLost(
 ) {
 	c.log.WarnContext(ctx, "partitions lost; dropping in-memory commit progress", "partitions", partitions)
 	c.registry.DropLost(partitions)
+	c.dispatcher.Forget(partitions)
 	// DropLost already closed the states (Accepting=false); now clear the
 	// desired state and unconditionally resume, or a later re-assignment
 	// would silently starve the partitions on kgo's sticky pause set.

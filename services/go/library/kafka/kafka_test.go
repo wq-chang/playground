@@ -17,6 +17,7 @@ import (
 	"go-services/library/kafka"
 	"go-services/library/require"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -841,5 +842,224 @@ func TestKafkaConsumerResumeAfterRunRestartRetriesFailedRecord(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("second run did not stop")
+	}
+}
+
+// TestKafkaConsumerConsumeResetOffsetAtEnd verifies that
+// WithConsumeResetOffset actually reaches franz-go: a fresh consumer group with
+// the default (AtStart) replays the seeded history, while AtEnd skips it and
+// still delivers records produced after startup.
+func TestKafkaConsumerConsumeResetOffsetAtEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	topic := fmt.Sprintf("test-reset-offset-%d", time.Now().UnixNano())
+	require.NoError(t, testKafka.CreateTopic(ctx, topic), "failed to create topic")
+
+	seeder, err := kgo.NewClient(kgo.SeedBrokers(testKafka.PlainBrokers...))
+	require.NoError(t, err, "failed to create seeder client")
+	defer seeder.Close()
+
+	for i := range 3 {
+		record := &kgo.Record{Topic: topic, Value: fmt.Appendf(nil, "history-%d", i)}
+		require.NoError(t, seeder.ProduceSync(ctx, record).FirstErr(), "failed to seed history")
+	}
+
+	var (
+		mu   sync.Mutex
+		seen []string
+	)
+	handler := func(_ context.Context, record *kgo.Record) error {
+		mu.Lock()
+		seen = append(seen, string(record.Value))
+		mu.Unlock()
+		return nil
+	}
+
+	client, err := kafka.New(
+		testKafka.PlainBrokers,
+		fmt.Sprintf("test-group-reset-%d", time.Now().UnixNano()),
+		kafka.WithSubscription(kafka.Subscription{
+			Topic:         topic,
+			Handler:       handler,
+			BatchHandler:  nil,
+			AckMode:       kafka.AckModeAtLeastOnce,
+			FailurePolicy: kafka.FailurePolicy{},
+		}),
+		kafka.WithConsumeResetOffset(kgo.NewOffset().AtEnd()),
+	)
+	require.NoError(t, err, "failed to create kafka client")
+	defer client.Close()
+
+	runErrs := make(chan error, 1)
+	go func() {
+		runErrs <- client.Consumer.Run(ctx)
+	}()
+
+	// The seeded history is behind AtEnd, so nothing may be replayed. The
+	// default AtStart would deliver these within a few hundred milliseconds.
+	time.Sleep(time.Second)
+
+	mu.Lock()
+	replayed := append([]string(nil), seen...)
+	mu.Unlock()
+	assert.Equal(t, len(replayed), 0, "AtEnd must not replay seeded history")
+
+	// A record produced after startup must still be delivered, proving the
+	// consumer is actually running and assigned.
+	require.NoError(t, client.Producer.ProduceSync(ctx, &kgo.Record{
+		Topic: topic,
+		Value: []byte("live-1"),
+	}), "failed to produce live record")
+
+	require.True(t, waitForCondition(10*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) > 0
+	}), "consumer should receive records produced after startup")
+
+	mu.Lock()
+	got := append([]string(nil), seen...)
+	mu.Unlock()
+	assert.Equal(t, got[0], "live-1", "only the live record should be consumed")
+
+	select {
+	case err := <-runErrs:
+		if err != nil && ctx.Err() == nil {
+			t.Fatalf("consumer should keep running: %v", err)
+		}
+	default:
+	}
+}
+
+// TestKafkaConsumerCarriesRecordsOnQuietTopic is the regression guard for the
+// dispatcher carry path: records that do not fit in the partition queue must be
+// retried from the dispatcher itself, not only when a later poll happens to
+// return new records. The topic goes quiet after the initial poll, which is
+// exactly the case where a stranded carry would otherwise never drain.
+func TestKafkaConsumerCarriesRecordsOnQuietTopic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	topic := fmt.Sprintf("test-carry-%d", time.Now().UnixNano())
+	require.NoError(t, testKafka.CreateTopic(ctx, topic), "failed to create topic")
+
+	const recordCount = 20
+
+	var (
+		mu        sync.Mutex
+		seen      = make(map[int64]struct{}, recordCount)
+		release   = make(chan struct{})
+		blockOnce sync.Once
+	)
+
+	handler := func(_ context.Context, record *kgo.Record) error {
+		// Block the first delivery so the tiny queue fills and the dispatcher
+		// has to carry the rest of the polled batch.
+		blockOnce.Do(func() { <-release })
+		mu.Lock()
+		seen[record.Offset] = struct{}{}
+		mu.Unlock()
+		return nil
+	}
+
+	client, err := kafka.New(
+		testKafka.PlainBrokers,
+		fmt.Sprintf("test-group-carry-%d", time.Now().UnixNano()),
+		kafka.WithSubscription(kafka.Subscription{
+			Topic:         topic,
+			Handler:       handler,
+			BatchHandler:  nil,
+			AckMode:       kafka.AckModeAtLeastOnce,
+			FailurePolicy: kafka.FailurePolicy{},
+		}),
+		kafka.WithQueueCapacity(2),
+		kafka.WithDispatchTimeout(10*time.Millisecond),
+		kafka.WithConsumeResetOffset(kgo.NewOffset().AtStart()),
+	)
+	require.NoError(t, err, "failed to create kafka client")
+	defer client.Close()
+
+	// Produce everything before Run so the first poll returns the whole set and
+	// the queue capacity cannot hold it.
+	for i := range recordCount {
+		require.NoError(t, client.Producer.ProduceSync(ctx, &kgo.Record{
+			Topic: topic,
+			Value: fmt.Appendf(nil, "carry-%d", i),
+		}), "failed to produce record")
+	}
+
+	runErrs := make(chan error, 1)
+	go func() {
+		runErrs <- client.Consumer.Run(ctx)
+	}()
+
+	// Give the dispatch loop time to hit the capacity timeout at least once.
+	time.Sleep(500 * time.Millisecond)
+	close(release)
+
+	require.True(t, waitForCondition(20*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == recordCount
+	}), "every carried record must be delivered on a quiet topic, got %d/%d", len(seen), recordCount)
+
+	mu.Lock()
+	missing := make([]int64, 0)
+	for offset := range int64(recordCount) {
+		if _, ok := seen[offset]; !ok {
+			missing = append(missing, offset)
+		}
+	}
+	mu.Unlock()
+	assert.Equal(t, len(missing), 0, "no offsets may be missing: %v", missing)
+
+	select {
+	case err := <-runErrs:
+		if err != nil && ctx.Err() == nil {
+			t.Fatalf("consumer should keep running: %v", err)
+		}
+	default:
+	}
+}
+
+// TestKafkaConsumerFailsOnBadCredentials verifies that a wrong SASL password
+// fails Consumer.Run instead of leaving a healthy-looking consumer that can
+// never connect. Authentication failures happen on the connection path, so this
+// exercises the broker-connect hook rather than the fetch-error classifier.
+func TestKafkaConsumerFailsOnBadCredentials(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	topic := fmt.Sprintf("test-bad-auth-%d", time.Now().UnixNano())
+	require.NoError(t, testKafka.CreateTopic(ctx, topic), "failed to create topic")
+
+	client, err := kafka.New(
+		testKafka.AuthBrokers,
+		fmt.Sprintf("test-group-bad-auth-%d", time.Now().UnixNano()),
+		kafka.WithAuth(testKafka.Username, "definitely-not-the-password", kafka.AuthMechanismScram512),
+		kafka.WithSubscription(kafka.Subscription{
+			Topic:         topic,
+			Handler:       func(context.Context, *kgo.Record) error { return nil },
+			BatchHandler:  nil,
+			AckMode:       kafka.AckModeAtLeastOnce,
+			FailurePolicy: kafka.FailurePolicy{},
+		}),
+		kafka.WithConsumeResetOffset(kgo.NewOffset().AtStart()),
+	)
+	require.NoError(t, err, "client creation is lazy and should succeed")
+	defer client.Close()
+
+	runErrs := make(chan error, 1)
+	go func() {
+		runErrs <- client.Consumer.Run(ctx)
+	}()
+
+	select {
+	case err := <-runErrs:
+		require.Error(t, err, "bad credentials must fail the run")
+		assert.ErrorIs(t, err, kerr.SaslAuthenticationFailed, "the SASL failure must be surfaced")
+	case <-ctx.Done():
+		t.Fatal("Run did not fail on bad credentials")
 	}
 }

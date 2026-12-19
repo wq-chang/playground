@@ -630,3 +630,183 @@ func TestDispatcher_PausedTopicRecordsDroppedOffset(t *testing.T) {
 	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 5}}},
 		"seek to the first dropped record")
 }
+
+// TestDispatcher_Dispatch_BoundedWaitCarriesRecords pins the bounded-wait
+// contract: when capacity never arrives within the timeout, Dispatch returns
+// without error, keeps the undelivered records buffered, and enqueues them on a
+// later pass. Nothing may be dropped.
+func TestDispatcher_Dispatch_BoundedWaitCarriesRecords(t *testing.T) {
+	router := consumer.NewRouter(func(...string) {})
+	broker := newFetchBrokerStub()
+	fetch := consumer.NewFetchController(time.Now, broker)
+	registry := consumer.NewPartitionRegistry(testlogger.NewLogger())
+
+	require.NoError(t, router.Register(sub("t")), "should register topic")
+
+	// Fill the queue completely so the dispatcher cannot make progress.
+	ps, created, err := registry.GetOrCreate(
+		context.Background(),
+		consumer.Key{Topic: "t", Partition: 0},
+		sub("t"),
+		1,
+	)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	require.True(t, created, "state should be newly created")
+
+	enqueued, _ := ps.TryEnqueue([]*kgo.Record{makeRecord("t", 0, 0)})
+	require.Equal(t, enqueued, 1, "queue should be full")
+
+	capacityCh := make(chan struct{}, 1)
+	d := consumer.NewDispatcher(
+		router,
+		fetch,
+		registry,
+		func(ps *consumer.PartitionState) {},
+		1,
+		capacityCh,
+	)
+	d.SetCapacityTimeout(20 * time.Millisecond)
+
+	start := time.Now()
+	err = d.Dispatch(context.Background(), context.Background(), []*kgo.Record{makeRecord("t", 0, 1)})
+	require.NoError(t, err, "bounded wait must not fail the dispatch")
+	assert.Less(t, time.Since(start), time.Second, "dispatch must return at the timeout")
+	assert.True(t, d.HasPending(), "undelivered records must be carried")
+
+	// Drain the queue and free capacity, then let the next pass enqueue the
+	// carried record.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	drained, ok := ps.Dequeue(ctx)
+	require.True(t, ok, "should dequeue the first record")
+	assert.Equal(t, len(drained), 1, "first batch has one record")
+
+	go func() { capacityCh <- struct{}{} }()
+	require.NoError(t, d.Dispatch(context.Background(), context.Background(), nil), "second dispatch should succeed")
+	assert.False(t, d.HasPending(), "carried records should be delivered")
+
+	carried, ok := ps.Dequeue(ctx)
+	require.True(t, ok, "carried record should be enqueued")
+	assert.Equal(t, len(carried), 1, "one carried record")
+	assert.Equal(t, carried[0].Offset, int64(1), "carried record keeps its offset")
+}
+
+// TestDispatcher_ClearDropsCarry verifies shutdown/rebalance cleanup.
+func TestDispatcher_ClearDropsCarry(t *testing.T) {
+	router := consumer.NewRouter(func(...string) {})
+	broker := newFetchBrokerStub()
+	fetch := consumer.NewFetchController(time.Now, broker)
+	registry := consumer.NewPartitionRegistry(testlogger.NewLogger())
+
+	require.NoError(t, router.Register(sub("t")), "should register topic")
+
+	ps, _, err := registry.GetOrCreate(context.Background(), consumer.Key{Topic: "t", Partition: 0}, sub("t"), 1)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	ps.TryEnqueue([]*kgo.Record{makeRecord("t", 0, 0)})
+
+	d := consumer.NewDispatcher(router, fetch, registry, func(*consumer.PartitionState) {}, 1, make(chan struct{}, 1))
+	d.SetCapacityTimeout(10 * time.Millisecond)
+	require.NoError(t, d.Dispatch(context.Background(), context.Background(), []*kgo.Record{makeRecord("t", 0, 1)}), "dispatch")
+	require.True(t, d.HasPending(), "record should be carried")
+
+	d.Clear()
+	assert.False(t, d.HasPending(), "clear must drop carried records")
+}
+
+// TestDispatcher_ForgetDropsOnlyRevokedPartitions verifies that a rebalance only
+// discards buffered records for the partitions we lost, and delivers the rest.
+func TestDispatcher_ForgetDropsOnlyRevokedPartitions(t *testing.T) {
+	router := consumer.NewRouter(func(...string) {})
+	broker := newFetchBrokerStub()
+	fetch := consumer.NewFetchController(time.Now, broker)
+	registry := consumer.NewPartitionRegistry(testlogger.NewLogger())
+
+	require.NoError(t, router.Register(sub("t")), "should register topic")
+
+	// Two full partitions: neither can accept the new records yet.
+	for _, partition := range []int32{0, 1} {
+		ps, _, err := registry.GetOrCreate(
+			context.Background(),
+			consumer.Key{Topic: "t", Partition: partition},
+			sub("t"),
+			1,
+		)
+		require.NoError(t, err, "GetOrCreate should succeed")
+		ps.TryEnqueue([]*kgo.Record{makeRecord("t", partition, 0)})
+	}
+
+	capacityCh := make(chan struct{}, 1)
+	d := consumer.NewDispatcher(
+		router,
+		fetch,
+		registry,
+		func(*consumer.PartitionState) {},
+		1,
+		capacityCh,
+	)
+	d.SetCapacityTimeout(10 * time.Millisecond)
+
+	require.NoError(t, d.Dispatch(context.Background(), context.Background(), []*kgo.Record{
+		makeRecord("t", 0, 1),
+		makeRecord("t", 1, 1),
+	}), "dispatch should carry both partitions")
+	require.True(t, d.HasPending(), "records should be carried")
+
+	// Partition 1 is revoked: its carried record must never be enqueued.
+	d.Forget(map[string][]int32{"t": {1}})
+
+	// Free both queues so capacity exists for whatever survived.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, partition := range []int32{0, 1} {
+		ps, ok := registry.Get(consumer.Key{Topic: "t", Partition: partition})
+		require.True(t, ok, "state should exist")
+		_, ok = ps.Dequeue(ctx)
+		require.True(t, ok, "queue should drain")
+	}
+
+	capacityCh <- struct{}{}
+	require.NoError(t, d.Dispatch(context.Background(), context.Background(), nil), "second dispatch")
+	assert.False(t, d.HasPending(), "surviving records should be delivered")
+
+	ps0, ok := registry.Get(consumer.Key{Topic: "t", Partition: 0})
+	require.True(t, ok, "partition 0 state should exist")
+	delivered, ok := ps0.Dequeue(ctx)
+	require.True(t, ok, "partition 0 record should be delivered")
+	assert.Equal(t, len(delivered), 1, "one record for partition 0")
+	assert.Equal(t, delivered[0].Offset, int64(1), "partition 0 carried offset")
+
+	ps1, ok := registry.Get(consumer.Key{Topic: "t", Partition: 1})
+	require.True(t, ok, "partition 1 state should exist")
+	emptyCtx, emptyCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer emptyCancel()
+	_, ok = ps1.Dequeue(emptyCtx)
+	assert.False(t, ok, "revoked partition must not receive its carried record")
+}
+
+// TestDispatcher_DropsBatchForClosingPartition verifies that a batch aimed at a
+// closing partition is dropped instead of being carried forever: the records
+// stay uncommitted and are replayed after the rebalance.
+func TestDispatcher_DropsBatchForClosingPartition(t *testing.T) {
+	router := consumer.NewRouter(func(...string) {})
+	broker := newFetchBrokerStub()
+	fetch := consumer.NewFetchController(time.Now, broker)
+	registry := consumer.NewPartitionRegistry(testlogger.NewLogger())
+
+	require.NoError(t, router.Register(sub("t")), "should register topic")
+
+	ps, _, err := registry.GetOrCreate(context.Background(), consumer.Key{Topic: "t", Partition: 0}, sub("t"), 1)
+	require.NoError(t, err, "GetOrCreate should succeed")
+	ps.TryEnqueue([]*kgo.Record{makeRecord("t", 0, 0)})
+	ps.BeginClosing()
+
+	d := consumer.NewDispatcher(router, fetch, registry, func(*consumer.PartitionState) {}, 1, make(chan struct{}, 1))
+	d.SetCapacityTimeout(10 * time.Millisecond)
+
+	start := time.Now()
+	require.NoError(t, d.Dispatch(context.Background(), context.Background(), []*kgo.Record{
+		makeRecord("t", 0, 1),
+	}), "dispatch must not fail for a closing partition")
+	assert.Less(t, time.Since(start), time.Second, "closing partition must not block on capacity")
+	assert.False(t, d.HasPending(), "closing partition batch must be dropped, not carried")
+}

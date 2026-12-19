@@ -3,6 +3,8 @@ package consumer_test
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1371,4 +1373,44 @@ func TestWorkerRunner_BatchPauseAtFirstRecordRecordsFloor(t *testing.T) {
 	require.Equal(t, len(broker.setOffsets), 1, "the first failed batch record must be floored")
 	assert.Equal(t, broker.setOffsets[0], map[string]map[int32]kgo.EpochOffset{"t": {0: {Epoch: -1, Offset: 7}}},
 		"seek to the batch's first record")
+}
+
+// findLogEntry returns the first captured entry whose message contains substr.
+func findLogEntry(capture *testlogger.LogCapture, substr string) (testlogger.LogEntry, bool) {
+	for _, entry := range capture.GetOutput() {
+		if strings.Contains(entry.Msg, substr) {
+			return entry, true
+		}
+	}
+	return testlogger.LogEntry{Fields: nil, Msg: "", Level: slog.LevelInfo}, false
+}
+
+// TestWorkerRunner_TopicPauseIsLoggedAsError pins the operational contract that
+// a durable topic pause, which stops consumption until ResumeTopic or a restart,
+// is reported at Error level with enough context to find the poison record.
+func TestWorkerRunner_TopicPauseIsLoggedAsError(t *testing.T) {
+	run, runCtx, reg, fetch, _, client := startWorker(t)
+	defer stopWorker(run)
+
+	logger, capture := testlogger.New()
+	committer := consumer.NewCommitter(reg, client, consumer.CommitConfig{})
+	executor := consumer.NewRecordExecutor(logger)
+	wr := consumer.NewWorkerRunner(logger, run, committer, executor, reg, fetch, 4, make(chan struct{}, 1), nil)
+
+	ps := getPS(t, reg, subFailsThenPause(), runCtx)
+	wr.Start(ps)
+
+	ps.TryEnqueue([]*kgo.Record{{Topic: "t", Partition: 3, Offset: 17}})
+
+	assertEventually(t, 2*time.Second, "topic should be paused after handler exhaustion stop", func() bool {
+		return fetch.IsTopicPaused("t")
+	})
+
+	entry, ok := findLogEntry(capture, "kafka topic paused")
+	require.True(t, ok, "pausing a topic must be logged")
+	assert.Equal(t, entry.Level, slog.LevelError, "pause must be logged at error level")
+	assert.Equal(t, entry.Fields["topic"], "t", "log should name the topic")
+	assert.Equal(t, entry.Fields["partition"], any(int64(3)), "log should name the partition")
+	assert.Equal(t, entry.Fields["offset"], any(int64(17)), "log should name the failing offset")
+	assert.NotNil(t, entry.Fields["err"], "log should carry the failure cause")
 }

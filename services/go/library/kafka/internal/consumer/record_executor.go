@@ -12,6 +12,17 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+// dlqMetadataKeys are the dead-letter headers this package owns. They are
+// replaced (never stacked) when a dead-letter record is dead-lettered again. A
+// user header that merely starts with "dlq-" is not ours and is preserved.
+var dlqMetadataKeys = map[string]struct{}{
+	"dlq-original-topic":     {},
+	"dlq-original-partition": {},
+	"dlq-original-offset":    {},
+	"dlq-attempts":           {},
+	"dlq-error":              {},
+}
+
 // RecordResult reports the outcome of a single-record handler execution.
 type RecordResult struct {
 	Cause      error
@@ -320,9 +331,17 @@ func waitForRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+// enrichDLQRecord builds the dead-letter record for a failed original. It
+// copies the user headers, replaces any of this package's dead-letter metadata
+// (a DLQ record that fails again must carry one set of dlq-* headers, not a
+// growing stack), preserves the original timestamp so the dead-letter topic
+// keeps event time, and appends the failure metadata.
 func enrichDLQRecord(original *kgo.Record, handlerErr error, attempts int, dlqTopic string) *kgo.Record {
-	headers := make([]kgo.RecordHeader, 0, len(original.Headers)+5)
+	headers := make([]kgo.RecordHeader, 0, len(original.Headers)+len(dlqMetadataKeys))
 	for _, h := range original.Headers {
+		if _, ours := dlqMetadataKeys[h.Key]; ours {
+			continue
+		}
 		headers = append(headers, kgo.RecordHeader{
 			Key:   h.Key,
 			Value: append([]byte(nil), h.Value...),
@@ -337,9 +356,10 @@ func enrichDLQRecord(original *kgo.Record, handlerErr error, attempts int, dlqTo
 		kgo.RecordHeader{Key: "dlq-error", Value: []byte(handlerErr.Error())},
 	)
 	return &kgo.Record{
-		Topic:   dlqTopic,
-		Key:     append([]byte(nil), original.Key...),
-		Value:   append([]byte(nil), original.Value...),
-		Headers: headers,
+		Topic:     dlqTopic,
+		Key:       append([]byte(nil), original.Key...),
+		Value:     append([]byte(nil), original.Value...),
+		Headers:   headers,
+		Timestamp: original.Timestamp,
 	}
 }

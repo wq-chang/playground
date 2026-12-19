@@ -38,7 +38,7 @@ func TestConsumer_New_ValidConfig(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
 
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 	require.NotNil(t, c, "Consumer should not be nil")
 }
@@ -57,7 +57,7 @@ func TestConsumer_New_WithStartupSubscriptions(t *testing.T) {
 		AckModeAtMostOnce,
 	)
 
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed with startup subscriptions")
 
 	snap := c.router.Snapshot()
@@ -67,7 +67,7 @@ func TestConsumer_New_WithStartupSubscriptions(t *testing.T) {
 func TestConsumer_AddSubscription(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	sub := Subscription{
@@ -92,7 +92,7 @@ func TestConsumer_AddSubscription(t *testing.T) {
 func TestConsumer_AddSubscription_Duplicate(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	sub := Subscription{
@@ -113,7 +113,7 @@ func TestConsumer_AddSubscription_Duplicate(t *testing.T) {
 func TestConsumer_AddSubscription_Invalid(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	sub := Subscription{
@@ -130,7 +130,7 @@ func TestConsumer_AddSubscription_Invalid(t *testing.T) {
 func TestConsumer_AddTopic(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	handler := func(context.Context, *kgo.Record) error { return nil }
@@ -146,7 +146,7 @@ func TestConsumer_AddTopic(t *testing.T) {
 func TestConsumer_AddBatchTopic(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	handler := func(context.Context, []*kgo.Record) BatchResult { return BatchResult{} }
@@ -162,7 +162,7 @@ func TestConsumer_AddBatchTopic(t *testing.T) {
 func TestConsumer_ResumeTopic(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	assert.True(t, c.fetch.PauseTopic("t", errors.New("boom")), "pause applies")
@@ -174,7 +174,7 @@ func TestConsumer_ResumeTopic(t *testing.T) {
 func TestConsumer_Run_CancelsOnContext(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -187,7 +187,7 @@ func TestConsumer_Run_CancelsOnContext(t *testing.T) {
 func TestConsumer_Run_RejectsConcurrentRun(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	// Start the first run's lifecycle so runState is active, without
@@ -213,7 +213,7 @@ func TestConsumer_Run_RejectsConcurrentRun(t *testing.T) {
 func TestConsumer_NormalizesOnRegister(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	err = c.AddSubscription(Subscription{
@@ -308,7 +308,7 @@ func (s *stubFetchClient) CommitOffsetsSync(ctx context.Context, offsets map[str
 // newTestConsumer creates a Consumer with stubbed collaborators for rebalance tests.
 func newTestConsumer(t *testing.T, stub *stubFetchClient) *Consumer {
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	WithShutdownTimeout(time.Second)(cfg)
+	require.NoError(t, WithShutdownTimeout(time.Second)(cfg), "apply shutdown timeout")
 	return newTestConsumerWithConfig(t, stub, cfg)
 }
 
@@ -329,16 +329,28 @@ func newTestConsumerWithConfig(t *testing.T, stub *stubFetchClient, cfg *config)
 		},
 	)
 
+	dispatcher := consumer.NewDispatcher(
+		router,
+		fetch,
+		registry,
+		func(*consumer.PartitionState) {},
+		10,
+		make(chan struct{}, 1),
+	)
+
 	return &Consumer{
-		cfg:        cfg,
-		kgoClient:  nil,
-		log:        testlogger.NewLogger(),
-		router:     router,
-		fetch:      fetch,
-		runState:   run,
-		registry:   registry,
-		committer:  committer,
-		dispatcher: nil,
+		cfg:          cfg,
+		authErr:      nil,
+		kgoClient:    nil,
+		log:          testlogger.NewLogger(),
+		router:       router,
+		fetch:        fetch,
+		runState:     run,
+		registry:     registry,
+		committer:    committer,
+		dispatcher:   dispatcher,
+		pollErr:      consumer.NewPollErrorPolicy(time.Now, time.Minute),
+		seenPollErrs: nil,
 	}
 }
 
@@ -560,9 +572,9 @@ func TestConsumer_OnPartitionsRevoked_StopsWaitingWhenContextCancelled(t *testin
 func TestConsumer_WaitForWorkersToStop_TimeOutAndFailClosed(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	WithShutdownTimeout(50 * time.Millisecond)(cfg)
+	require.NoError(t, WithShutdownTimeout(50*time.Millisecond)(cfg), "apply shutdown timeout")
 
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	_, beginErr := c.runState.Begin()
@@ -586,9 +598,9 @@ func TestConsumer_WaitForWorkersToStop_TimeOutAndFailClosed(t *testing.T) {
 func TestConsumer_WaitForWorkersToStop_Completes(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	WithShutdownTimeout(50 * time.Millisecond)(cfg)
+	require.NoError(t, WithShutdownTimeout(50*time.Millisecond)(cfg), "apply shutdown timeout")
 
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	runCtx, err := c.runState.Begin()
@@ -693,7 +705,7 @@ func TestConsumer_OnPartitionsRevoked_BoundedDrain(t *testing.T) {
 	// by the shutdown timeout instead of hanging the rebalance callback.
 	stub := &stubFetchClient{}
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	WithShutdownTimeout(30 * time.Millisecond)(cfg)
+	require.NoError(t, WithShutdownTimeout(30*time.Millisecond)(cfg), "apply shutdown timeout")
 	c := newTestConsumerWithConfig(t, stub, cfg)
 
 	key := consumer.Key{Topic: "t", Partition: 0}
@@ -725,12 +737,12 @@ func TestConsumer_Run_ExternalClientClose_ReturnsCleanSignal(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	logger, capture := testlogger.New()
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	WithShutdownTimeout(100 * time.Millisecond)(cfg)
+	require.NoError(t, WithShutdownTimeout(100*time.Millisecond)(cfg), "apply shutdown timeout")
 	// A long flush interval keeps the commit loop's ticker out of the test
 	// window so the outcome is deterministic.
-	WithFlushInterval(time.Hour)(cfg)
+	require.NoError(t, WithFlushInterval(time.Hour)(cfg), "apply flush interval")
 	cfg.logger = logger
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	// A dirty partition makes the shutdown finalize attempt a real commit,
@@ -753,7 +765,7 @@ func TestConsumer_Run_ExternalClientClose_ReturnsCleanSignal(t *testing.T) {
 func TestConsumer_PausedTopicsReturnsCopy(t *testing.T) {
 	kgoClient := newTestKgoClient(t)
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	c, err := newConsumer(cfg, kgoClient, nil)
+	c, err := newConsumer(cfg, kgoClient, nil, newAuthFailure())
 	require.NoError(t, err, "newConsumer should succeed")
 
 	c.fetch.PauseTopic("t", errors.New("boom"))
@@ -767,7 +779,7 @@ func TestConsumer_PausedTopicsReturnsCopy(t *testing.T) {
 func TestConsumer_OnPartitionsRevoked_ClosesBeforeResuming(t *testing.T) {
 	stub := &stubFetchClient{}
 	cfg := newConfig([]string{"localhost:9092"}, "test-group")
-	WithShutdownTimeout(time.Second)(cfg)
+	require.NoError(t, WithShutdownTimeout(time.Second)(cfg), "apply shutdown timeout")
 	c := newTestConsumerWithConfig(t, stub, cfg)
 
 	key := consumer.Key{Topic: "t", Partition: 0}
