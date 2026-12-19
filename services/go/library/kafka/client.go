@@ -1,10 +1,13 @@
 package kafka
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl"
@@ -12,69 +15,114 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 )
 
+// AuthMechanism represents the SASL authentication mechanism.
+type AuthMechanism string
+
+const (
+	// AuthMechanismPlain uses SASL/PLAIN authentication.
+	AuthMechanismPlain AuthMechanism = "PLAIN"
+	// AuthMechanismScram256 uses SASL/SCRAM-SHA-256 authentication.
+	AuthMechanismScram256 AuthMechanism = "SCRAM-SHA-256"
+	// AuthMechanismScram512 uses SASL/SCRAM-SHA-512 authentication.
+	AuthMechanismScram512 AuthMechanism = "SCRAM-SHA-512"
+)
+
 // Client owns the shared franz-go client and exposes the consumer and producer
 // capability wrappers that operate on it.
+//
+// Close flushes buffered produce records (bounded by WithCloseFlushTimeout)
+// before shutting the client down, so a deferred Close does not silently drop
+// asynchronous Produce calls. Use CloseContext to supply your own deadline.
 type Client struct {
-	Consumer  *Consumer
-	Producer  *Producer
-	kgoClient *kgo.Client
-	closeOnce sync.Once
-	closed    bool
-	mu        sync.RWMutex
+	// Consumer exposes the package's topic subscription and consumption APIs.
+	Consumer *Consumer
+	// Producer exposes the package's record publishing APIs.
+	Producer          *Producer
+	log               *slog.Logger
+	kgoClient         *kgo.Client
+	closeErr          error
+	closeFlushTimeout time.Duration
+	closeOnce         sync.Once
 }
 
-// Close closes the shared franz-go client used by both Consumer and Producer.
+// Close flushes buffered produce records and closes the shared franz-go client
+// used by both Consumer and Producer. The flush is bounded by
+// WithCloseFlushTimeout; a flush failure is logged because Close cannot return
+// it. It is safe to call more than once, and safe to call concurrently.
 func (c *Client) Close() {
 	if c == nil {
 		return
 	}
-
-	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		c.mu.Unlock()
-		if c.kgoClient != nil {
-			c.kgoClient.Close()
-		}
-	})
+	if err := c.CloseContext(context.Background()); err != nil && c.log != nil {
+		c.log.Warn("kafka client close: producer flush failed", "err", err)
+	}
 }
 
-func (c *Client) isClosed() bool {
+// CloseContext behaves like Close but returns the producer flush error and
+// honors the caller's deadline (further bounded by WithCloseFlushTimeout).
+// Buffered records whose flush fails are discarded when the client closes.
+func (c *Client) CloseContext(ctx context.Context) error {
 	if c == nil {
-		return false
+		return nil
 	}
-
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.closed
+	c.closeOnce.Do(func() {
+		if c.kgoClient == nil {
+			return
+		}
+		flushCtx, cancel := context.WithTimeout(ctx, c.closeFlushTimeout)
+		defer cancel()
+		c.closeErr = c.kgoClient.Flush(flushCtx)
+		c.kgoClient.Close()
+	})
+	return c.closeErr
 }
 
 // New creates and initializes a Kafka client using a single shared
 // kgo.Client. This is the primary entry point for the kafka package.
 //
-// It automatically configures the client based on the provided brokers, groupId, and
-// functional options. It handles:
-//   - SASL Authentication (Plain, SCRAM-256, SCRAM-512)
-//   - Topic routing based on registered handlers
-//   - Offset management strategy (e.g., disabling auto-commit for AtLeastOnce mode)
+// It configures the shared client from the provided brokers, consumer group ID,
+// and functional options. It handles:
+//   - SASL Authentication (Plain, SCRAM-256, SCRAM-512) and optional TLS
+//   - Topic routing based on registered subscriptions
+//   - Package-managed manual offset commits with rebalance coordination
 //
 // Both Client.Consumer and Client.Producer share the same underlying TCP connections
 // to the Kafka brokers, which is more resource-efficient than creating separate clients.
 //
-// Any topics registered through WithTopic are subscribed up front via kgo.ConsumeTopics
-// during client creation. Additional topics can be registered later through
-// Consumer.AddTopic, which updates both the consumer's handler router and the franz-go
-// runtime subscription.
+// Any topics registered through WithSubscription / WithTopic are subscribed up front
+// via kgo.ConsumeTopics during client creation. Additional topics can be registered
+// later through Consumer.AddSubscription / Consumer.AddTopic, which update both the
+// consumer router and the franz-go runtime subscription.
+//
+// Invalid configuration (no brokers, empty group id, bad subscription) is
+// returned as an error; options never panic.
 func New(brokers []string, groupId string, opts ...Option) (*Client, error) {
 	cfg := newConfig(brokers, groupId)
 	for _, opt := range opts {
-		opt(cfg)
+		if opt == nil {
+			continue
+		}
+		if err := opt(cfg); err != nil {
+			return nil, fmt.Errorf("kafka option: %w", err)
+		}
+	}
+	if err := cfg.finalize(); err != nil {
+		return nil, fmt.Errorf("invalid kafka config: %w", err)
 	}
 
-	topics := slices.Collect(maps.Keys(cfg.topicRouter))
+	topics := slices.Collect(maps.Keys(cfg.subscriptions))
+	// The broker-connect hook needs a latch that survives past client creation:
+	// SASL failures happen on the connection path, before any poll.
+	authErr := newAuthFailure()
 	kgoOpts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.brokers...),
 		kgo.ConsumerGroup(cfg.groupId),
+		// Retriable fetch errors (notably UNKNOWN_TOPIC_OR_PARTITION) are
+		// stripped by default, which would make the poll-error policy unable
+		// to detect a permanently missing topic. Keep them so they reach the
+		// consumer's classifier.
+		kgo.KeepRetryableFetchErrors(),
+		kgo.WithHooks(saslConnectHook{failure: authErr}),
 	}
 	if len(topics) > 0 {
 		kgoOpts = append(kgoOpts, kgo.ConsumeTopics(topics...))
@@ -104,35 +152,48 @@ func New(brokers []string, groupId string, opts ...Option) (*Client, error) {
 		kgoOpts = append(kgoOpts, kgo.SASL(m))
 	}
 
-	if cfg.ackMode == AckModeAtLeastOnce {
-		kgoOpts = append(kgoOpts, kgo.DisableAutoCommit())
-	}
-
 	kgoOpts = append(kgoOpts, cfg.kgoOpts...)
+
+	var consumer *Consumer
+	kgoOpts = append(kgoOpts,
+		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsRevoked(func(ctx context.Context, cl *kgo.Client, partitions map[string][]int32) {
+			if consumer == nil {
+				return
+			}
+			consumer.onPartitionsRevoked(ctx, cl, partitions)
+		}),
+		kgo.OnPartitionsLost(func(ctx context.Context, _ *kgo.Client, partitions map[string][]int32) {
+			if consumer == nil {
+				return
+			}
+			consumer.onPartitionsLost(ctx, partitions)
+		}),
+	)
 
 	kgoClient, err := kgo.NewClient(kgoOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create kgo client: %w", err)
 	}
 
-	client := &Client{
-		Consumer:  nil,
-		Producer:  nil,
-		kgoClient: kgoClient,
-		closeOnce: sync.Once{},
-		closed:    false,
-		mu:        sync.RWMutex{},
-	}
+	producer := newProducer(kgoClient)
 
-	consumer, err := newConsumer(cfg, client)
+	consumer, err = newConsumer(cfg, kgoClient, producer, authErr)
 	if err != nil {
-		client.Close()
+		kgoClient.Close()
 		return nil, fmt.Errorf("failed to initialize consumer: %w", err)
 	}
-	producer := newProducer(cfg, client)
 
-	client.Consumer = consumer
-	client.Producer = producer
+	client := &Client{
+		Consumer:          consumer,
+		Producer:          producer,
+		log:               cfg.logger,
+		kgoClient:         kgoClient,
+		closeErr:          nil,
+		closeFlushTimeout: cfg.closeFlushTimeout,
+		closeOnce:         sync.Once{},
+	}
 
 	return client, nil
 }

@@ -21,7 +21,7 @@ The user-facing single-page application built with React and TypeScript. Provide
 - TypeScript for type safety
 - Mantine UI for styling
 - Vite for fast development and builds
-- ESLint + Prettier for code quality
+- Oxlint + Oxfmt for code quality
 
 **How to Run**:
 
@@ -156,7 +156,7 @@ go run ./backend/cmd  # Run Backend server
 
 ## Keycloak (Authentication Provider)
 
-**Technology**: Keycloak 26.6.1 (Java 21)
+**Technology**: Keycloak 26.8.3 (Java 21)
 
 **Description**:
 The centralized authentication and authorization service using the OpenID Connect/OAuth2 protocols. Provides user management, single sign-on, and custom event listeners via SPIs.

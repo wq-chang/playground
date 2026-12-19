@@ -1,6 +1,6 @@
 # CI Pipeline Architecture
 
-This document describes the current **moon v2.2.3** based CI/CD flow for the Playground monorepo.
+This document describes the current **moon** based CI/CD flow for the Playground monorepo.
 
 ---
 
