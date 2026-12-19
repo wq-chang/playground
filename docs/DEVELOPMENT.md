@@ -5,7 +5,7 @@
 Ensure you have the following installed before starting:
 
 - **Runtimes**
-  - **Go** 1.26 or higher
+  - **Go** 1.27 or higher
   - **Java** 21 or higher (for services in `services/java`)
   - **Node.js** (v24+) and npm
 - **Infrastructure & DevOps**

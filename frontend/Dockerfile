@@ -15,7 +15,7 @@ COPY frontend ./
 RUN npm run build
 
 # Runtime stage - serve with nginx
-FROM nginx:alpine
+FROM nginx:1.31-alpine
 WORKDIR /usr/share/nginx/html
 
 # Copy built assets
