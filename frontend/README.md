@@ -1,50 +1,20 @@
-# React + TypeScript + Vite
+# Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+React 19 + TypeScript + Vite frontend for the playground monorepo, using Mantine and TanStack Router.
 
-Currently, two official plugins are available:
+## Commands
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react/README.md) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react) uses [SWC](https://swc.rs/) for Fast Refresh
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type aware lint rules:
-
-- Configure the top-level `parserOptions` property like this:
-
-```js
-export default tseslint.config({
-  languageOptions: {
-    // other options...
-    parserOptions: {
-      project: ['./tsconfig.node.json', './tsconfig.app.json'],
-      tsconfigRootDir: import.meta.dirname,
-    },
-  },
-});
+```bash
+npm install
+npm run dev       # Development server at http://localhost:5173
+npm run build     # tsc -b + Vite production build
+npm run test      # Vitest
+npm run lint      # Oxlint (type-aware via tsrs)
+npm run format    # Oxfmt (sorts imports and package.json fields)
 ```
 
-- Replace `tseslint.configs.recommended` to `tseslint.configs.recommendedTypeChecked` or `tseslint.configs.strictTypeChecked`
-- Optionally add `...tseslint.configs.stylisticTypeChecked`
-- Install [eslint-plugin-react](https://github.com/jsx-eslint/eslint-plugin-react) and update the config:
+## Tooling
 
-```js
-// eslint.config.js
-import react from 'eslint-plugin-react';
-
-export default tseslint.config({
-  // Set the react version
-  settings: { react: { version: '18.3' } },
-  plugins: {
-    // Add the react plugin
-    react,
-  },
-  rules: {
-    // other rules...
-    // Enable its recommended rules
-    ...react.configs.recommended.rules,
-    ...react.configs['jsx-runtime'].rules,
-  },
-});
-```
+- **Linting:** [Oxlint](https://oxc.rs/docs/guide/usage/linter) configured in `.oxlintrc.json`, with type-aware rules enabled through `tsrs`. On NixOS, `programs.nix-ld.enable = true` is required for the type-aware backend binary.
+- **Formatting:** [Oxfmt](https://oxc.rs/docs/guide/usage/formatter) configured in `.oxfmtrc.json`, with built-in import sorting and `package.json` field sorting enabled. Use `npx oxfmt --check .` to check formatting without writing.
+- **Testing:** Vitest with jsdom.

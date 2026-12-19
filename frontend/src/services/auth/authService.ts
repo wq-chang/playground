@@ -1,5 +1,6 @@
-import { useAuthStore } from '@/stores/authStore';
 import Keycloak from 'keycloak-js';
+
+import { useAuthStore } from '@/stores/authStore';
 
 const keycloak = new Keycloak({
   url: import.meta.env.VITE_REALM_URL,
@@ -18,17 +19,12 @@ export const initKeycloak = async () => {
   const isAuthenticated = await keycloak.init({
     checkLoginIframe: false,
     onLoad: 'check-sso',
-    silentCheckSsoRedirectUri:
-      window.location.origin + '/silent-check-sso.html',
+    silentCheckSsoRedirectUri: window.location.origin + '/silent-check-sso.html',
   });
 
   useAuthStore
     .getState()
-    .setAuth(
-      isAuthenticated,
-      keycloak.token ?? null,
-      keycloak.refreshToken ?? null,
-    );
+    .setAuth(isAuthenticated, keycloak.token ?? null, keycloak.refreshToken ?? null);
 };
 
 export const login = async () => {
@@ -38,11 +34,7 @@ export const login = async () => {
 
   useAuthStore
     .getState()
-    .setAuth(
-      keycloak.authenticated,
-      keycloak.token ?? null,
-      keycloak.refreshToken ?? null,
-    );
+    .setAuth(keycloak.authenticated, keycloak.token ?? null, keycloak.refreshToken ?? null);
 };
 
 export const logout = async () => {

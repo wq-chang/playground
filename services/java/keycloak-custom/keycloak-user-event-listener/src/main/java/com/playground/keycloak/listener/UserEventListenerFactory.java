@@ -64,16 +64,16 @@ public class UserEventListenerFactory implements EventListenerProviderFactory {
   }
 
   private EventPublisher buildPublisher(Config.Scope config) {
-    String brokers = getEnvString(config, "kafka_brokers");
-    String securityProvidersConfig = config.get("kafka_security_providers_config");
+    String brokers = getEnvString(config, "kafka-brokers");
+    String securityProvidersConfig = config.get("kafka-security-providers-config");
     String topic = getEnvString(config, "topic");
-    long closeTimeout = getEnvLong(config, "close_timeout");
-    int maxRetries = getEnvInt(config, "max_retries");
-    long initialBackoffMillis = getEnvLong(config, "initial_backoff_millis");
+    long closeTimeout = getEnvLong(config, "close-timeout");
+    int maxRetries = getEnvInt(config, "max-retries");
+    long initialBackoffMillis = getEnvLong(config, "initial-backoff-millis");
 
-    int deliveryTimeout = getEnvInt(config, "kafka_delivery_timeout_ms_config");
-    int requestTimeout = getEnvInt(config, "kafka_request_timeout_ms_config");
-    long lingerMs = getEnvLong(config, "kafka_linger_ms");
+    int deliveryTimeout = getEnvInt(config, "kafka-delivery-timeout-ms-config");
+    int requestTimeout = getEnvInt(config, "kafka-request-timeout-ms-config");
+    long lingerMs = getEnvLong(config, "kafka-linger-ms");
     ObjectMapper objectMapper = new ObjectMapper();
 
     Properties props = new Properties();
@@ -89,10 +89,10 @@ public class UserEventListenerFactory implements EventListenerProviderFactory {
     props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5);
 
     props.put("security.protocol", securityProvidersConfig);
-    String saslMechanism = config.get("kafka_sasl_mechanism");
+    String saslMechanism = config.get("kafka-sasl-mechanism");
     if (saslMechanism != null && !saslMechanism.isBlank()) {
-      String kafkaUser = getEnvString(config, "kafka_user");
-      String kafkaPassword = getEnvString(config, "kafka_password");
+      String kafkaUser = getEnvString(config, "kafka-user");
+      String kafkaPassword = getEnvString(config, "kafka-password");
       props.put("sasl.mechanism", saslMechanism);
       String jaasConfig =
           String.format(

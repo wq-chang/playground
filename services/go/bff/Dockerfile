@@ -1,5 +1,5 @@
 # Multi-stage build for Go BFF service
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 WORKDIR /app
 
 # Copy go mod files
@@ -15,7 +15,7 @@ COPY services/go ./
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-w -s" -o /app/bin/bff ./bff/cmd/bff
 
 # Runtime stage
-FROM alpine:latest
+FROM alpine:3.25
 RUN apk --no-cache add ca-certificates
 WORKDIR /root/
 

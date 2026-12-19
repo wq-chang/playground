@@ -82,7 +82,7 @@ moon run :local-up
 
 ### **React Component Organization**
 
-Route files export only the Route definition; components live in separate files. This satisfies ESLint fast-refresh rules.
+Route files export only the Route definition; components live in separate files. This satisfies oxlint's fast-refresh rule (`react/only-export-components`).
 
 ✅ **Correct:**
 
@@ -165,7 +165,8 @@ Quick reference:
 | ----------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | **Java version conflict**     | Keycloak requires Java 21; future services may need Java 25+          | Maven multi-module allows per-module overrides; `keycloak-custom/pom.xml` overrides `<source>21</source>` |
 | **direnv not loaded**         | Local environment commands need secrets from `localmock/.envrc`       | Use the `:local-*` Moon tasks or wrap commands with `direnv exec localmock`                               |
-| **ESLint fast-refresh fails** | Route files exporting both Route config and components                | Separate components to `frontend/src/pages/`; route files only export Route                               |
+| **Oxlint fast-refresh fails** | Route files exporting both Route config and components                | Separate components to `frontend/src/pages/`; route files only export Route                               |
+| **Oxlint type-aware lint fails on NixOS** | `tsrs` is a dynamically linked FHS binary                  | Enable `programs.nix-ld.enable = true` in NixOS config                                                    |
 | **Docker build fails**        | Maven can't find parent POM if build context is at child module level | Build context must be at parent directory (`../services/java/`)                                           |
 
 **Troubleshooting common issues:**
@@ -178,35 +179,30 @@ Quick reference:
 
 ## CI & Automation
 
-### Python-Based Change Detection
+### Moon-Based Change Detection
 
-The CI pipeline uses a Python script (`.github/scripts/ci_detect_changes.py`) to detect which services changed and selectively run tests:
+The CI pipeline uses moon's project graph and Git-based affected detection (no standalone script):
 
-- **Detection logic:** Script compares git refs and identifies changed files in `services/go/`, `services/java/`, and `frontend/`
-- **Service detection:** Go services at `services/go/{bff,backend,library}`; Java modules via closest ancestor `pom.xml`; React at `frontend/`
-- **Library changes:** If `services/go/library` changes, all Go services (BFF, Backend) are rebuilt to use updated shared code
-- **Branch handling:** New branches (base SHA = all zeros) use `origin/main` as comparison base
-- **Output:** JSON format with `has_*_changes` booleans and `*_modules` lists for each language
+- **Detection:** `MOON_BASE=<base-sha> MOON_HEAD=<head-sha> moon query projects --affected --downstream deep`
+- **Ref resolution:** PRs compare `pull_request.base.sha` → `head.sha`; pushes use `github.event.before` → `github.sha`; a zero base SHA falls back to `origin/main`
+- **Language flags:** per-language queries with `--language <go|java|typescript> --tasks '...'` emit `has_{go,java,web}_projects` and `has_{go,java,web}_docker_projects`
+- **Dependency propagation:** `dependsOn` in `moon.yml` plus `--downstream deep` rebuilds dependent projects (e.g. `go-services`/`go-library` changes affect Go services)
+- **Dockerfile changes:** `.moon/tasks/docker.yml` inherits `docker`/`docker-push` into application projects containing a `Dockerfile`; since the Dockerfile is a project input, Dockerfile-only edits mark that project affected
 
 See `docs/CI.md` for detailed architecture.
 
-### GitHub Actions Workflow
+### GitHub Actions Workflows
 
-The `.github/workflows/ci.yml` workflow:
-
-1. Detects changes on every PR and push to main
-2. Runs selective tests based on detection results
-3. Conditional job execution: `if: needs.detect-changes.outputs.has_*_changes == 'true'`
-4. Posts summary of tested modules to PR/commit
-
-No hardcoded environment variable references for service paths—script uses fixed directory structure.
+- **`.github/workflows/ci.yml`:** `detect-changes` computes the flags, then `go-ci` / `java-ci` / `web-ci` run only when their project or Docker flag is true; each job runs `moon run :<task> --affected`, builds affected images via `:docker` on PRs, and builds plus pushes them to GHCR via `:docker-push` on `main`
+- **`.github/workflows/cd.yml`:** runs after a successful CI run on `main`, re-detects deployable projects via `moon query projects --affected --tasks 'docker|docker-push'`, and lists them (deploy logic is still a TODO)
+- **Dependabot:** `.github/dependabot.yml` updates `github-actions`, `gomod`, `npm`, `maven`, and `docker` ecosystems (one `docker` entry per Dockerfile directory)
 
 ---
 
 ## Maintenance
 
 - **Last verified:** 2026-04-23
-- **Version compatibility:** Go 1.26, Java 21/25, Node v24, PostgreSQL, Kafka, Python 3.12
+- **Version compatibility:** Go 1.27, Java 21/25, Node v24, PostgreSQL, Kafka, Python 3.12
 - **Discipline:** Code changes must update docs in same commit to prevent drift
 
-**Verify against codebase:** Run `moon run :build`, `moon run :test`, and `moon run :lint` to catch issues; check `docs/SERVICES.md` ports against `docker-compose.yml`; verify Java versions in POMs match constraints; test CI script locally with `.github/scripts/ci_detect_changes.py --base main --current HEAD`.
+**Verify against codebase:** Run `moon run :build`, `moon run :test`, and `moon run :lint` to catch issues; check `docs/SERVICES.md` ports against `docker-compose.yml`; verify Java versions in POMs match constraints; verify CI affected detection locally with `MOON_BASE=main MOON_HEAD=HEAD moon query projects --affected --downstream deep`.
