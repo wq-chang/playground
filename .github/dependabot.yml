@@ -103,3 +103,20 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
+
+  - package-ecosystem: "docker-compose"
+    directory: "/localmock"
+    schedule:
+      interval: "daily"
+      time: "09:00"
+      timezone: "UTC"
+    labels:
+      - "dependencies"
+      - "docker-compose"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    groups:
+      localmock-images:
+        patterns:
+          - "*"

@@ -1,5 +1,6 @@
-import { useAuthStore } from '@/stores/authStore';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { useAuthStore } from '@/stores/authStore';
 
 let authService: typeof import('@/services/auth/authService');
 
@@ -46,11 +47,7 @@ describe('initKeycloak', () => {
     await authService.initKeycloak();
 
     const store = useAuthStore.getState();
-    expect(store.setAuth).toHaveBeenCalledWith(
-      true,
-      'fake-token',
-      'fake-refresh-token',
-    );
+    expect(store.setAuth).toHaveBeenCalledWith(true, 'fake-token', 'fake-refresh-token');
   });
 
   it('should not re-init if already initiated', async () => {
@@ -67,11 +64,7 @@ describe('login', () => {
     await authService.login();
 
     const store = useAuthStore.getState();
-    expect(store.setAuth).toHaveBeenCalledWith(
-      true,
-      'fake-token',
-      'fake-refresh-token',
-    );
+    expect(store.setAuth).toHaveBeenCalledWith(true, 'fake-token', 'fake-refresh-token');
   });
 });
 

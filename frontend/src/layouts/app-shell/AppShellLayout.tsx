@@ -1,6 +1,3 @@
-import { CustomNavLink } from '@/components/CustomNavLink';
-import { login, logout } from '@/services/auth/authService';
-import { useAuthStore } from '@/stores/authStore';
 import {
   AppShell,
   AppShellHeader,
@@ -16,6 +13,10 @@ import { useDisclosure } from '@mantine/hooks';
 import { LogIn, LogOut } from 'lucide-react';
 import { ReactNode } from 'react';
 
+import { CustomNavLink } from '@/components/CustomNavLink';
+import { login, logout } from '@/services/auth/authService';
+import { useAuthStore } from '@/stores/authStore';
+
 type AppShellLayoutProps = {
   children: ReactNode;
 };
@@ -25,13 +26,7 @@ const renderAuthButton = (isAuthenticated: boolean) => {
   const label = isAuthenticated ? 'Logout' : 'Login';
   const authAction = isAuthenticated ? logout : login;
 
-  return (
-    <NavLink
-      leftSection={icon}
-      label={label}
-      onClick={() => void authAction()}
-    />
-  );
+  return <NavLink leftSection={icon} label={label} onClick={() => void authAction()} />;
 };
 
 const AppShellLayout = ({ children }: AppShellLayoutProps) => {
